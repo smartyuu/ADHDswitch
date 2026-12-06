@@ -61,6 +61,7 @@ def main():
 
     db = get_db()
     before = db.query("SELECT COUNT(*) AS n FROM events")[0]["n"]
+    before_id = db.query("SELECT MAX(id) m FROM events")[0]["m"] or 0
     print("[ok] 起始事件数: %d" % before)
 
     print("\n启动守护进程（%d 秒）...\n" % seconds)
@@ -108,10 +109,13 @@ def main():
     print("\n" + HR)
     print("[1] 采集")
     print("  新增事件: %d" % added)
+    # 只统计**本次运行新增**的事件。
+    # 早先版本扫全表，历史遗留的重复行会让每次冒烟都误报，
+    # 在 18 天试验里会让人以为采集又坏了。
     dupes = db.query(
         "SELECT COUNT(*) AS n FROM (SELECT ts,kind,app,window_title,path,url,"
-        "COUNT(*) c FROM events GROUP BY ts,kind,app,window_title,path,url"
-        " HAVING c > 1)")[0]["n"]
+        "COUNT(*) c FROM events WHERE id > ? GROUP BY ts,kind,app,window_title,"
+        "path,url HAVING c > 1)", (before_id,))[0]["n"]
     print("  重复事件组: %d %s" % (dupes, "(ok)" if dupes == 0 else "(有问题!)"))
 
     print("\n[2] 工作区识别")
