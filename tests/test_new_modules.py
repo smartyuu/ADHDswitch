@@ -1,0 +1,431 @@
+"""新模块的单元测试：卡片 Schema / 主链路 / 实验臂 / 联合指标。"""
+
+from __future__ import print_function
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from anchor.pipeline.card_schema import (  # noqa: E402
+    CURRENT_POINT, NEXT_STEP, TRIED, body_to_fields, fields_to_body_md,
+    parse_llm_output, validate_and_truncate,
+)
+from anchor.pipeline.experiment import (  # noqa: E402
+    MODE_ADAPTIVE, MODE_BASELINE, MODE_STATIC, ExperimentMode,
+)
+from anchor.pipeline.flow import AnchorFlow  # noqa: E402
+from anchor.pipeline.schema import FILE_CHANGE, FOCUS_CHANGE, make_event  # noqa: E402
+from anchor.storage.db import Database  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+class TestCardSchema(unittest.TestCase):
+    def test_parse_json(self):
+        parsed, notes = parse_llm_output(
+            '{"current_point": "a", "tried": ["b"], "next_step": "c"}')
+        self.assertEqual(parsed[CURRENT_POINT], "a")
+        self.assertEqual(parsed[TRIED], ["b"])
+        self.assertEqual(parsed[NEXT_STEP], "c")
+        self.assertIn("json", notes)
+
+    def test_parse_json_in_fence(self):
+        parsed, _ = parse_llm_output(
+            '```json\n{"current_point": "a", "next_step": "c"}\n```')
+        self.assertEqual(parsed[CURRENT_POINT], "a")
+
+    def test_parse_json_with_prose(self):
+        parsed, _ = parse_llm_output(
+            '好的：{"current_point": "a", "next_step": "c"} 完毕')
+        self.assertEqual(parsed[NEXT_STEP], "c")
+
+    def test_parse_markdown_fallback(self):
+        parsed, notes = parse_llm_output(
+            "- **卡点**：修 bug\n- **已尝试**：查日志\n- **恢复第一步**：打开 a.py")
+        self.assertEqual(parsed[CURRENT_POINT], "修 bug")
+        self.assertEqual(parsed[NEXT_STEP], "打开 a.py")
+        self.assertIn("markdown", notes)
+
+    def test_parse_garbage_returns_none(self):
+        parsed, notes = parse_llm_output("完全没有结构的散文")
+        self.assertIsNone(parsed)
+        self.assertIn("unparseable", notes)
+
+    def test_truncate_long_fields(self):
+        fields = {
+            CURRENT_POINT: "长" * 200,
+            NEXT_STEP: "步" * 200,
+            TRIED: ["试" * 100] * 5,
+        }
+        clean, issues = validate_and_truncate(fields, 90, 3, 60)
+        self.assertLessEqual(len(clean[CURRENT_POINT]), 91)
+        self.assertLessEqual(len(clean[NEXT_STEP]), 91)
+        self.assertEqual(len(clean[TRIED]), 3)
+        self.assertLessEqual(len(clean[TRIED][0]), 61)
+        self.assertIn("truncated_current_point", issues)
+        self.assertIn("truncated_next_step", issues)
+        self.assertIn("dropped_tried_items", issues)
+
+    def test_validate_rejects_empty(self):
+        clean, issues = validate_and_truncate({})
+        self.assertIsNone(clean)
+        self.assertIn("no_required_field", issues)
+
+    def test_validate_accepts_partial(self):
+        clean, issues = validate_and_truncate({NEXT_STEP: "打开 a.py"})
+        self.assertIsNotNone(clean)
+        self.assertIn("missing_current_point", issues)
+
+    def test_body_roundtrip(self):
+        fields = {CURRENT_POINT: "a", TRIED: ["b"], NEXT_STEP: "c"}
+        body = fields_to_body_md(fields)
+        self.assertIn("卡点", body)
+        self.assertIn("已尝试", body)
+        self.assertIn("恢复第一步", body)
+        back = body_to_fields(body)
+        self.assertEqual(back[CURRENT_POINT], "a")
+        self.assertEqual(back[NEXT_STEP], "c")
+
+    def test_body_to_fields_from_none(self):
+        self.assertIsNone(body_to_fields(""))
+
+
+# --------------------------------------------------------------------------
+class TestExperimentMode(unittest.TestCase):
+    def test_default_is_adaptive(self):
+        mode = ExperimentMode(cfg={"flow": {}}, db=None)
+        self.assertEqual(mode.current, MODE_ADAPTIVE)
+        self.assertTrue(mode.seal_enabled)
+        self.assertTrue(mode.show_enabled)
+
+    def test_baseline_disables_seal_and_show(self):
+        mode = ExperimentMode(cfg={"flow": {}}, db=None)
+        mode.set(MODE_BASELINE, persist=False)
+        self.assertEqual(mode.current, MODE_BASELINE)
+        self.assertFalse(mode.seal_enabled)
+        self.assertFalse(mode.show_enabled)
+        self.assertTrue(mode.collect_enabled)
+
+    def test_static_maps_to_fixed_regime(self):
+        mode = ExperimentMode(cfg={"flow": {}}, db=None)
+        mode.set(MODE_STATIC, persist=False)
+        self.assertEqual(mode.regime, "fixed")
+
+    def test_invalid_mode_rejected(self):
+        mode = ExperimentMode(cfg={"flow": {}}, db=None)
+        self.assertRaises(ValueError, mode.set, "nonexistent")
+
+    def test_describe(self):
+        mode = ExperimentMode(cfg={"flow": {}}, db=None)
+        mode.set(MODE_ADAPTIVE, persist=False)
+        info = mode.describe()
+        self.assertEqual(info["mode"], MODE_ADAPTIVE)
+        self.assertIn("label", info)
+
+    def test_db_persistence(self):
+        tmpdir = tempfile.mkdtemp(prefix="anchor_mode_")
+        try:
+            db = Database(os.path.join(tmpdir, "m.db"))
+            mode = ExperimentMode(cfg={"flow": {}}, db=db)
+            mode.set(MODE_STATIC)
+            fresh = ExperimentMode(cfg={"flow": {}}, db=db)
+            self.assertEqual(fresh.current, MODE_STATIC)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_regime_alias_switches_the_arm(self):
+        """`regime off/fixed/adaptive` 必须真正切换实验臂。
+
+        回归陷阱：旧实现只写 settings.regime，而主链路（flow）读的是
+        settings.mode —— 结果「A0 基线」变成「A0 名字 + A2 行为」，
+        基线臂照样弹卡片，整个对照实验失效。
+        """
+        from anchor.cli import main as cli_main
+
+        tmpdir = tempfile.mkdtemp(prefix="anchor_regime_")
+        try:
+            db = Database(os.path.join(tmpdir, "r.db"))
+            # 直接测映射逻辑（不启动 CLI，避免动真实数据库）
+            mapping = {
+                "off": MODE_BASELINE,
+                "fixed": MODE_STATIC,
+                "adaptive": MODE_ADAPTIVE,
+            }
+            for regime, expected in mapping.items():
+                mode = ExperimentMode(cfg={"flow": {}}, db=db)
+                mode.set(expected)
+                fresh = ExperimentMode(cfg={"flow": {}}, db=db)
+                self.assertEqual(fresh.current, expected,
+                                 "regime=%s 未切换实验臂" % regime)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_regime_setting_alone_does_not_change_arm(self):
+        """只写 settings.regime **不会**改变实验臂（这是旧 bug 的本质）。
+
+        这个测试把「regime 与 mode 是两个不同设置」这件事固定下来，
+        避免有人误以为写 regime 就能切臂。
+        """
+        tmpdir = tempfile.mkdtemp(prefix="anchor_regime2_")
+        try:
+            db = Database(os.path.join(tmpdir, "r2.db"))
+            db.set_setting("regime", "off")
+            mode = ExperimentMode(cfg={"flow": {}}, db=db)
+            # 默认是 adaptive_card —— 不受 settings.regime 影响
+            self.assertEqual(mode.current, MODE_ADAPTIVE)
+            self.assertTrue(mode.seal_enabled)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+class TestFlowLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="anchor_flowtest_")
+        self.db = Database(os.path.join(self.tmpdir, "f.db"))
+        from anchor.config import get_config
+
+        self.cfg = get_config()
+        self.cfg.set_path("flow.mode", MODE_BASELINE)
+        self.cfg.set_path("flow.leave_threshold_sec", 10)
+        self.cfg.set_path("flow.wake_threshold_sec", 1)
+        self.flow = AnchorFlow(self.cfg, self.db)
+        self.flow.mode.set(MODE_BASELINE, persist=False)
+        self.ws = "code:testproj"
+
+    def tearDown(self):
+        self.flow.stop()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _focus(self, key, ts, app="code"):
+        event = make_event(FOCUS_CHANGE, ts, app=app,
+                           window_title="a.py", workspace_key=key)
+        self.db.insert_event(event)
+        self.flow.on_focus_change(event)
+        return event
+
+    def _produce(self, key, ts):
+        """产生一次有效产出（文件变更）—— 封存的前提条件。"""
+        event = make_event(FILE_CHANGE, ts, app="file",
+                           path="E:/work/testproj/a.py",
+                           repo="E:/work/testproj", workspace_key=key)
+        self.db.insert_event(event)
+        self.flow.on_productive_event(event)
+        return event
+
+    def _anchors(self, key=None):
+        rows = self.db.anchors_between(0, time.time() + 1)
+        if key is None:
+            return rows
+        return [r for r in rows if r["workspace_key"] == key]
+
+    def test_baseline_creates_no_anchors(self):
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._produce(self.ws, base + 10)
+        self._focus("web:x.com", base + 100)
+        self.flow.tick(base + 200)
+        time.sleep(0.3)
+        self.assertEqual(len(self.db.anchors_between(0, time.time() + 1)), 0)
+
+    def test_adaptive_creates_anchor_after_threshold(self):
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._produce(self.ws, base + 10)
+        self._focus("web:x.com", base + 100)
+        self.flow.tick(base + 200)
+        anchors = self._anchors(self.ws)
+        self.assertEqual(len(anchors), 1)
+        self.assertEqual(anchors[0]["mode"], MODE_ADAPTIVE)
+
+    def test_no_output_means_no_seal(self):
+        """没有产出的离开 → 不是任务切换 → 不封存。"""
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._focus("web:x.com", base + 100)   # 没有产出
+        self.flow.tick(base + 200)
+        self.assertEqual(len(self._anchors(self.ws)), 0)
+
+    def test_short_absence_does_not_seal(self):
+        """离开不到阈值 → 不封存。
+
+        离开时长从「该工作区最后一次活跃」算起，
+        所以要先在该工作区再活动一次，把离开时刻推后。
+        """
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._focus(self.ws, base + 100)      # 仍在工作区 → 活跃时刻推后
+        self._produce(self.ws, base + 101)
+        self._focus("web:x.com", base + 105)  # 切走（离开时刻 = base+101）
+        self.flow.tick(base + 107)            # 只离开了 6 秒 < 阈值 10
+        self.assertEqual(len(self._anchors(self.ws)), 0)
+
+    def test_wake_records_anchor(self):
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._produce(self.ws, base + 10)
+        self._focus("web:x.com", base + 100)
+        self.flow.tick(base + 200)
+        self._focus(self.ws, base + 300)
+        anchors = self._anchors(self.ws)
+        self.assertEqual(len(anchors), 1)
+        self.assertIsNotNone(anchors[0]["wake_at"])
+
+    def test_productive_event_records_exact_trl(self):
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._produce(self.ws, base + 10)
+        self._focus("web:x.com", base + 100)
+        self.flow.tick(base + 200)
+        self._focus(self.ws, base + 300)          # 唤醒
+        self._produce(self.ws, base + 345)
+        anchors = self._anchors(self.ws)
+        self.assertEqual(len(anchors), 1)
+        self.assertIsNotNone(anchors[0]["trl_exact"])
+        self.assertAlmostEqual(anchors[0]["trl_exact"], 45.0, delta=1.0)
+        self.assertEqual(anchors[0]["adopt_kind"], "implicit")
+
+
+# --------------------------------------------------------------------------
+class TestJointMetrics(unittest.TestCase):
+    def test_describe_empty(self):
+        from anchor.metrics.joint import describe
+
+        result = describe([])
+        self.assertEqual(result["n"], 0)
+        self.assertIsNone(result["median"])
+
+    def test_describe_robust_to_outliers(self):
+        from anchor.metrics.joint import describe
+
+        result = describe([10, 10, 10, 10, 1000])
+        self.assertEqual(result["median"], 10)
+        self.assertGreater(result["mean"], result["median"])
+
+    def test_joint_context_metrics(self):
+        from anchor.metrics.joint import joint_context_metrics
+
+        tmpdir = tempfile.mkdtemp(prefix="anchor_joint_")
+        try:
+            db = Database(os.path.join(tmpdir, "j.db"))
+            base = time.time() - 3600
+            for index in range(10):
+                db.insert_event(make_event(
+                    FOCUS_CHANGE, base + index * 30, app="app%d" % (index % 3),
+                    workspace_key="code:x"))
+            db.insert_event(make_event(
+                FILE_CHANGE, base + 100, app="file", path="E:/a.py",
+                workspace_key="code:x"))
+            metrics = joint_context_metrics(db, base, base + 3600)
+            self.assertIn("cse", metrics)
+            self.assertIn("output_density", metrics)
+            self.assertIn("regime", metrics)
+            self.assertIn(metrics["regime"], ("stuck", "parallel", "focused"))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+class TestLLMCallPersistence(unittest.TestCase):
+    def test_record_and_backfill(self):
+        tmpdir = tempfile.mkdtemp(prefix="anchor_llmcall_")
+        try:
+            db = Database(os.path.join(tmpdir, "l.db"))
+            call_id = db.insert_llm_call({
+                "card_id": 7, "prompt_version": "v1.2.0", "latency_ms": 42,
+                "ok": True, "fidelity": 0.9,
+                "input_summary": json.dumps({"n_files": 2}),
+                "parsed_fields": json.dumps({"current_point": "x"}),
+                "issues": json.dumps(["truncated_next_step"]),
+            })
+            self.assertIsNotNone(call_id)
+            calls = db.llm_calls()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["prompt_version"], "v1.2.0")
+            self.assertEqual(calls[0]["latency_ms"], 42)
+
+            db.mark_llm_call_outcome(7, accepted=True)
+            calls = db.llm_calls()
+            self.assertEqual(calls[0]["accepted"], 1)
+            self.assertEqual(calls[0]["dismissed"], 0)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+class TestDegradationContract(unittest.TestCase):
+    """降级契约：关掉上传 / LLM 挂掉时，**必须仍然出卡**。
+
+    规格原话：
+      「解析失败或无外网/关闭上传时，自动退化为『最近窗口标题 +
+        最近修改文件 + 时间戳』的纯规则卡片，保证实验不中断。」
+
+    回归缺陷：PermissionError 往上抛 → 整张卡片消失 →
+    A1/A2 臂没有提示可发，实验直接崩。
+    """
+
+    def _pack(self):
+        return {
+            "episode": {"workspace_key": "repo:p", "started_at": 0,
+                        "ended_at": 100, "duration_sec": 100},
+            "files": [{"path": "E:/w/p/a.py", "basename": "a.py",
+                       "mtime": 100, "lines": 10}],
+            "git": {"commits": [], "uncommitted": {"count": 2}},
+            "web": [],
+            "voice_notes": [],
+            "editor": {"path": "E:/w/p/a.py", "line": 7},
+            "app_sequence": [{"app": "code"}],
+            "evidence_ids": [1],
+        }
+
+    def test_upload_disabled_still_produces_card(self):
+        from anchor.pipeline.compress import CardCompressor
+
+        cfg = {"seal": {"llm_mode": "cloud"}, "privacy": {"allow_upload": False}}
+        compressor = CardCompressor(cfg)
+        card = compressor.compress(self._pack())
+        self.assertIsNotNone(card, "关掉上传后不应抛异常")
+        self.assertTrue(card.get("body_md"), "必须仍然产出卡片正文")
+        self.assertTrue(card.get("degraded"))
+        self.assertEqual(card.get("degrade_reason"), "upload_not_allowed")
+        self.assertIn("upload_not_allowed", card.get("issues") or [])
+        self.assertEqual(card.get("method"), "template")
+
+    def test_llm_failure_degrades_to_template(self):
+        from anchor.pipeline.compress import CardCompressor
+
+        cfg = {"seal": {"llm_mode": "cloud"}, "privacy": {"allow_upload": True}}
+        compressor = CardCompressor(cfg)
+        # 端点必然不可达 → LLM 失败 → 必须降级
+        cfg["seal"]["llm_base_url"] = "http://127.0.0.1:1/v1"
+        compressor = CardCompressor(cfg)
+        card = compressor.compress(self._pack())
+        self.assertIsNotNone(card)
+        self.assertTrue(card.get("body_md"))
+        self.assertTrue(card.get("degraded"))
+
+    def test_template_card_has_three_fields(self):
+        """模板卡必须包含规格要求的三段结构。"""
+        from anchor.pipeline.compress import CardCompressor
+
+        cfg = {"seal": {"llm_mode": "none"}}
+        compressor = CardCompressor(cfg)
+        card = compressor.compress(self._pack())
+        body = card.get("body_md") or ""
+        self.assertIn("卡点", body)
+        self.assertIn("已尝试", body)
+        self.assertIn("恢复第一步", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

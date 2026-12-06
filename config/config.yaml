@@ -1,0 +1,72 @@
+collect:
+  activitywatch_enabled: true
+  activitywatch_url: http://localhost:5600
+  win_focus_enabled: true
+  fs_events_enabled: true
+  git_enabled: true
+  voice_enabled: false
+  poll_interval: 5.0
+episode:
+  switch_threshold_sec: 480
+  idle_threshold_sec: 1800
+  require_productive_event: true
+  switch_grace_sec: 90
+  min_episode_sec: 120
+  seal_window_sec: 900
+  semantic_judge: false
+  semantic_override: false
+  semantic_min_events: 3
+  semantic_cooldown_sec: 300
+judge:
+  llm_mode: none
+seal:
+  llm_mode: none
+  llm_model: claude-sonnet-5-5
+  llm_base_url: ''
+  llm_api_key_env: ANCHOR_LLM_API_KEY
+  max_files: 10
+  max_urls: 8
+  max_body_chars: 220
+  max_field_chars: 90
+  max_tried_items: 3
+  max_tried_chars: 60
+  fidelity_threshold: 0.5
+scope:
+  enabled: true
+  max_title_segment: 48
+  learn_window_sec: 86400
+  affinity_llm_mode: ''
+  affinity_cooldown_sec: 300
+  affinity_max_calls_per_hour: 60
+  projects:
+  - path: E:\yzh_project\adhdswitch
+    name: adhdswitch
+  - path: E:\yzh_project\20260226毕设
+    name: thesis
+  - path: E:\yzh_project\PICOPANICO
+    name: picopanico
+  - path: E:\yzh_project\fuckaroundProj
+    name: fuckaround
+flow:
+  mode: adaptive_card
+  leave_threshold_sec: 180
+  wake_threshold_sec: 5
+  workers: 1
+  implicit_adopt: true
+  show_on_wake: true
+  static_trigger_sec: 300
+scheduler:
+  daily_budget: 12
+  min_interrupt_sec: 120
+  flow_window_sec: 1200
+  flow_min_events: 4
+  high_entropy_threshold: 0.75
+  nopro_threshold_sec: 300
+metrics:
+  entropy_window_sec: 3600
+  trl_cap_sec: 7200
+  return_min_dwell_sec: 30
+privacy:
+  raw_retention_days: 30
+  diff_retention_days: 7
+  allow_upload: false

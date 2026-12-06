@@ -1,0 +1,341 @@
+# Anchor 使用手册
+
+面向实现本身的操作文档。理论论证见 `PROPOSAL.md` / `THEORY.md`，实验设计见 `EXPERIMENTS.md`。
+
+---
+
+## 1. 环境
+
+- Python 3.8+（开发环境：3.8.6 / Windows 10）
+- 核心功能**零第三方依赖**（仅标准库）
+- 推荐安装：`pip install -r requirements.txt`
+
+```powershell
+cd E:\yzh_project\adhdswitch
+python -m pip install -r requirements.txt
+```
+
+---
+
+## 2. 快速开始
+
+```powershell
+# 1) 看状态
+python -m anchor.cli status
+
+# 2) 开始采集（前台，Ctrl+C 退出）
+python -m anchor.cli daemon --watch E:\yzh_project\adhdswitch
+
+# 3) 出一份报告
+python -m anchor.cli report
+
+# 4) 看生成的断点卡
+python -m anchor.cli cards
+```
+
+采集到的东西落在三个地方：
+
+| 位置 | 内容 |
+|---|---|
+| `data/anchor.db` | SQLite：原始事件、episode、卡片索引 |
+| `vault/cards/` | Markdown 断点卡（真相来源，可手改） |
+| `vault/restore_scripts/` | N3 重建脚本（`.cmd` / `.ps1`） |
+
+---
+
+## 3. 命令参考
+
+| 命令 | 作用 |
+|---|---|
+| `daemon [--watch DIR ...] [--regime off\|fixed\|adaptive]` | 运行采集守护进程 |
+| `report [--day YYYY-MM-DD] [--write]` | 输出 TRL / 切换熵 / 提示剂量 / 产出账本 |
+| `cards [--limit N]` | 列出最近断点卡 |
+| `seal` | 手动封存当前工作区（生成一张卡） |
+| `accept <card_id> [--run]` | 采纳卡片 → 生成重建脚本（`--run` 直接执行） |
+| `status` | 数据库 / 配置 / 计数概览 |
+| `regime off\|fixed\|adaptive` | 切换实验臂（写进 settings，下次启动生效） |
+| `privacy wipe [--before N]` | 清空全部 / 仅保留最近 N 天 |
+| `privacy retention` | 立即执行留存降级策略 |
+| `privacy audit` | 查看隐私审计摘要（只记类型，不记内容） |
+
+---
+
+## 4. 四个干预节点怎么跑
+
+### N1 封存（Seal）— 自动
+episode 关闭（切换到别的任务 或 空闲 30 分钟）时自动触发。
+要求该 episode 内有产出事件（否则跳过，避免噪音卡）。
+
+流程：`上下文包构造 → 脱敏 → 压缩 → 溯源校验 → 写 Markdown`
+
+压缩有两条路径：
+- `seal.llm_mode: none`（默认）→ 模板卡，**零出网**
+- `seal.llm_mode: local` → 本地 Ollama（`http://localhost:11434/v1`）
+- `seal.llm_mode: cloud` → 云端 API
+
+> 云端模式额外要求 `privacy.allow_upload: true` 且设置了 API key。
+> 否则会抛 `PermissionError` 并拒绝发送 —— 这是硬闸，不是提示。
+
+### N2 择时（Schedule）— 自动
+封存后的卡片进入待提示队列，由调度器决策：
+
+| regime | 行为 | 用途 |
+|---|---|---|
+| `off` | 从不提示 | 基线臂 A0 |
+| `fixed` | 离开满 5 分钟就弹 `text+restore` | 对照臂 A1 |
+| `adaptive` | 预算 + 深流保护 + 自适应颗粒度 | 实验臂 A2 |
+
+`adaptive` 的决策链（每一步都有可记录的理由）：
+1. 预算耗尽 → 跳过
+2. 中断 < 120s → 跳过（太碎，不值得打断）
+3. 深流概率 > 0.7 → 跳过（用户正在产出，别打扰）
+4. 用户已自行恢复 → 跳过
+5. 长中断但刚恢复 → 延后
+6. 展示，颗粒度按任务复杂度选 `micro` / `text` / `text+restore`
+
+### N3 重建（Restore）— 手动
+`python -m anchor.cli accept <card_id>` 生成重建脚本。
+脚本**只是打开文件/目录/网址**，不改内容、不上传任何东西。
+生成后你可以先打开读一遍，确认无误再执行。
+
+### N4 计量（Quantify）— 手动
+`python -m anchor.cli report --write` 把当日账本写进 `vault/daily/YYYY-MM-DD.md`。
+
+**账本里没有分数、没有排名、没有连续天数、没有红黑警示。**
+这是刻意的：工具一旦变成「失败的提醒物」，用户会弃用它，并产生比原问题更持久的自责。
+（依据见 `THEORY.md` T8 与 `REFERENCES.md` 中的 r/ADHD 定性研究。）
+
+---
+
+## 5. 指标口径（写代码前务必对齐）
+
+### TRL_prod（主指标）
+```
+TRL_prod = t(该工作区的首个产出事件) − t(离开该工作区)
+```
+- 「产出事件」= 文件写入 / Git commit / 非只读 shell 命令
+- 用户**不需要点任何按钮**，TRL 完全由日志派生
+- 超过 `metrics.trl_cap_sec`（默认 2 小时）视为「当日未返回」，单独统计，不并入均值
+
+### TRL_return（次指标）
+终点换成「前台回到原应用且持续 > 30 秒」。用于与既有文献对齐。
+**不能用它做主指标** —— 只切回窗口就能刷高它。
+
+### CSE（切换熵）
+归一化香农熵 `H(p) / log2(k)`，按窗口时长加权。
+跨窗口比较时用固定参考词表（`entropy_against_vocab`），否则不可比。
+
+> 熵本身不是好坏指标，它只是状态变量。真正要预测的是「高熵 + 无产出」的组合。
+
+---
+
+## 6. 隐私设计
+
+| 机制 | 实现 | 默认 |
+|---|---|---|
+| local-first | 原始轨迹只进本地 SQLite | 开启 |
+| 语境完整性 | 黑名单命中 → 整段剔除，事件标 `sensitivity=2` | 开启 |
+| Token 脱敏 | 正则替换 API key / token / 长随机串 | 开启 |
+| URL 净化 | 剥离 query 与 fragment | 开启 |
+| 出网闸门 | `prepare_for_llm()` 在 `allow_upload=false` 时抛异常 | 关闭出网 |
+| 留存降级 | 30 天后标题/URL 降级，7 天后 diff 清空 | 开启 |
+| 一键清空 | `privacy wipe` | — |
+
+黑名单可在 `config/config.yaml` 的 `privacy.blacklist` 扩充。
+
+---
+
+## 7. 配置
+
+优先级：内置默认 < `config/config.yaml` < `~/.anchor/config.yaml` < 环境变量。
+
+常用环境变量：
+- `ANCHOR_LLM_MODE` = `none` | `local` | `cloud`
+- `ANCHOR_LLM_API_KEY`
+- `ANCHOR_ALLOW_UPLOAD` = `1`
+- `ANCHOR_DAILY_BUDGET`
+
+用户级配置放 `~/.anchor/config.yaml`，内容与 `config/config.yaml` 同结构，
+只写想改的键即可（深度合并，不会覆盖未提及的默认值）。
+
+---
+
+## 8. 接入大模型
+
+系统有三个位置用到大模型：
+
+| 位置 | 任务 | 开关 |
+| --- | --- | --- |
+| N1 压缩 | 上下文包 → 3 行断点卡 | `seal.llm_mode` |
+| N2 语义判别 | 工作 vs 干扰 / 新任务 vs 延续 | `judge.llm_mode` + `episode.semantic_judge` |
+| 推理后端 | 统一调用封装 | `anchor/pipeline/llm_client.py` |
+
+### 8.1 配置
+
+推荐用环境变量（这样不把 key 写进文件）：
+
+```powershell
+$env:ANTHROPIC_BASE_URL="https://your-endpoint"
+$env:ANTHROPIC_AUTH_TOKEN="sk-..."
+```
+
+也支持 `ANCHOR_LLM_BASE_URL` / `ANCHOR_LLM_API_KEY`，
+或写进 `config/config.yaml`：
+
+```yaml
+seal:
+  llm_mode: cloud
+  llm_model: claude-sonnet-5-5
+  llm_base_url: https://your-endpoint
+```
+
+**还要开 `privacy.allow_upload: true`** —— 这是硬闸门，默认关闭，
+未授权时任何出网调用都会抛 `PermissionError`。
+
+### 8.2 诊断
+
+```powershell
+python -m anchor.cli llm-check
+```
+
+输出会告诉你：端点可达性、可用模型列表、推理是否成功、
+失败的话是**哪一类**问题（认证 / 模型名 / 上游 / 限流）以及怎么修。
+
+配套脚本：
+
+```powershell
+python scripts/llm_probe.py    --base-url <url>   # 单端点形态探测
+python scripts/llm_matrix.py   --base-url <url>   # 模型 × 形态 矩阵
+python scripts/llm_variants.py --base-url <url> --model <m>   # 请求变体穷举
+python scripts/llm_e2e.py                            # 假端点跑完整 LLM 链路
+```
+
+### 8.3 客户端自动处理的坑
+
+实测中转站常见的三个问题，客户端都自动绕过了：
+
+| 问题 | 表现 | 处理 |
+| --- | --- | --- |
+| 模型 id 带版本后缀 | 配 `claude-sonnet-5` 但实际是 `claude-sonnet-5-5` | 拉模型列表自动对齐 |
+| 新模型拒绝非默认 temperature | 400 `does not support non-default temperature` | 对 `-5` 系模型自动省略该参数 |
+| 端点形态不统一 | 有的站只支持 Anthropic，有的只支持 OpenAI | 两种都试，成功后记住 |
+
+### 8.4 降级行为
+
+**任何 LLM 失败都不会中断系统**：
+
+| 失败点 | 降级到 |
+| --- | --- |
+| 压缩失败 | 模板卡（最高频文件 + 最后编辑行 + 最后一条语音） |
+| 语义判别失败 | 规则判别（app 名单 + 标题/URL 关键词） |
+| 溯源校验不通过 | 模板卡，并在 payload 里记 `fidelity` |
+
+降级时判别来源标为 `source: rule`、压缩方法标为 `method: template`，
+数据里能区分二者 —— 这对 RQ3 的 ablation 分析是必需的。
+
+### 8.5 语义判别（机制变量）
+
+开启后，LLM 取代 app 黑名单来判断「这段活动算不算工作」：
+
+```yaml
+episode:
+  semantic_judge: true
+  semantic_override: true    # 以 LLM 判定为准
+  semantic_min_events: 3      # 活动片段太短不调 LLM
+  semantic_cooldown_sec: 300  # 同一工作区的判别冷却
+judge:
+  llm_mode: cloud
+```
+
+每次判别都会把 `verdict` / `reason` / `source` 写进事件 payload，
+所以「模型判错了」在数据里是**可见、可回溯**的 ——
+没有这一点就无法回答「为什么这条提示时机对/错」。
+
+---
+
+## 9. 常见问题
+
+**Q: 报告里 TRL 全是「未在当日返回」？**
+A: 采集时间太短。TRL 需要「离开 → 回来并产出」完整闭环，至少要几小时真实数据。
+先跑 `python scripts/simulate.py` 看管线是否正常，再用真实数据。
+
+**Q: 一直提示「非交互式会话」？**
+A: 你在服务 / 计划任务 / 无 RDP 会话下运行。此时 `GetForegroundWindow()` 返回 0，
+窗口标题采集会退化到 Z 序启发式。请在**交互式终端**里跑 `daemon`，
+或装 ActivityWatch 把它设为主采集源。
+
+**Q: 没有生成任何卡片？**
+A: 检查 `episode.require_productive_event` —— 默认只给「有产出」的 episode 生成卡。
+用 `python -m anchor.cli seal` 手动封存一次看是否报错。
+
+**Q: 想彻底关掉提示？**
+A: `python -m anchor.cli regime off`。
+
+---
+
+## 10. 开发
+
+```powershell
+# 单元测试（40 个）
+python -m unittest discover -s tests   # 66 个
+
+# 端到端验证（合成数据跑通全链路）
+python scripts/e2e_check.py             # 全链路
+python scripts/llm_e2e.py               # LLM 链路
+
+# 生成模拟数据
+python scripts/simulate.py --hours 8
+```
+
+`scripts/simulate.py` 生成的数据存在 `data/sim.db`，与真实数据 `data/anchor.db` 物理隔离，
+不会污染个人轨迹。
+
+---
+
+## 11. 目录结构
+
+```
+adhdswitch/
+├── anchor/
+│   ├── config.py              配置加载与合并
+│   ├── cli.py                 命令行入口
+│   ├── daemon.py              采集守护主循环
+│   ├── collectors/
+│   │   ├── win_focus.py       Win32 前台窗口钩子
+│   │   ├── aw_client.py       ActivityWatch REST 客户端
+│   │   ├── fs_events.py       文件事件（watchdog / 快照降级）
+│   │   ├── git_events.py      Git commit / diff
+│   │   ├── editor_state.py    编辑器状态（文件+行号）
+│   │   └── voice_note.py      本地语音备注（可选）
+│   ├── pipeline/
+│   │   ├── schema.py          统一事件 Schema
+│   │   ├── episode.py         工作区归属 + episode 切分
+│   │   ├── seal.py            N1 上下文包构造
+│   │   ├── compress.py        N1 LLM 压缩 + 溯源校验 + 模板降级
+│   │   ├── llm_client.py      统一推理后端（形态识别 / 模型对齐 / 错误分类）
+│   │   ├── judge.py           N2 语义判别器（工作 vs 干扰 / 新任务 vs 延续）
+│   │   ├── scheduler.py       N2 择时 / 预算 / 颗粒度
+│   │   └── ledger.py          N4 产出账本
+│   ├── metrics/
+│   │   ├── trl.py             TRL_prod / TRL_return
+│   │   └── entropy.py         CSE
+│   ├── storage/
+│   │   ├── db.py              SQLite 存储层
+│   │   ├── privacy.py         脱敏 / 语境完整性 / 出网闸门
+│   │   └── vault.py           Markdown 卡片 + 重建脚本
+│   └── ui/                    托盘 UI（待实现）
+├── config/config.yaml
+├── scripts/
+│   ├── simulate.py            合成数据生成
+│   ├── e2e_check.py           端到端验证
+│   ├── analyze.py             RQ1–RQ4 统计导出
+│   ├── llm_e2e.py             LLM 链路验证（假端点）
+│   ├── llm_check.py           LLM 端点诊断
+│   ├── llm_probe.py           单端点形态探测
+│   ├── llm_matrix.py          模型 × 形态 矩阵
+│   └── llm_variants.py        请求变体穷举
+├── tests/test_anchor.py
+├── data/                      SQLite（gitignore）
+├── vault/                     卡片与账本（gitignore）
+└── logs/
+```

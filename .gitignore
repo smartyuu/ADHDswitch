@@ -1,0 +1,19 @@
+# Anchor 本地数据（绝不入库）
+data/
+vault/
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器
+.vscode/
+.idea/
+
+# 系统
+Thumbs.db
+.DS_Store
