@@ -130,11 +130,16 @@ def main():
     cfg2 = dict(cfg)
     cfg2["privacy"] = {"allow_upload": False, "blacklist": [], "redact_patterns": []}
     compressor2 = CardCompressor(cfg2, PrivacyFilter(cfg2))
-    try:
-        compressor2.compress(PACK)
-        check("未授权出网时应抛错", False, "未抛错")
-    except PermissionError:
-        check("未授权出网时拒绝调用", True, "PermissionError")
+    # P2 修复：未授权出网**不能**抛 PermissionError 上来 ——
+    # 抛出去会让整张卡片消失，A1/A2 臂没有提示可发，实验直接崩。
+    # 正确行为是降级为纯规则模板卡，并记录 upload_not_allowed。
+    card2 = compressor2.compress(PACK)
+    check("未授权出网时不抛异常", card2 is not None)
+    check("未授权出网时降级为模板卡", card2.get("method") == "template",
+          card2.get("method", ""))
+    check("降级原因已记录", "upload_not_allowed" in (card2.get("issues") or []),
+          str(card2.get("issues")))
+    check("降级卡仍可交付", bool(card2.get("body_md")))
 
     server.shutdown()
     print()

@@ -164,6 +164,10 @@ class FocusWatcher(object):
         if not _AVAILABLE:
             return False
         self._stop.clear()
+        # 先把「当前前台窗口」记为已见状态：否则轮询线程第一轮会把
+        # 启动时的窗口再报一次，与调用方的启动对齐快照重复成两条事件。
+        hwnd, app, title = get_foreground_window()
+        self._last = (app, title)
         self._thread = threading.Thread(target=self._run, name="anchor-focus")
         self._thread.daemon = True
         self._thread.start()

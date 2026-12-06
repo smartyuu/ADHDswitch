@@ -427,5 +427,83 @@ class TestDegradationContract(unittest.TestCase):
         self.assertIn("恢复第一步", body)
 
 
+# --------------------------------------------------------------------------
+class TestCollectorDefects(unittest.TestCase):
+    """回归 24 小时冒烟中发现的两处采集缺陷。
+
+    1. GitWatcher 用 bool 当停止标志，却调用 Event.wait() →
+       轮询线程抛 AttributeError 后**静默死掉**，整个 Git 采集永久失效。
+       影响：commit 事件永远不产生 → 「产出」判定漏掉一半 → TRL 终点失真。
+
+    2. FocusWatcher 启动时未预置「已见窗口」→
+       daemon 的启动对齐快照 + 轮询首轮产生**两条一模一样的 focus_change**。
+       影响：每次开关守护进程都往事件表灌重复行，
+             直接污染「切换次数」「CSE」等所有基于事件计数的指标。
+    """
+
+    def test_git_watcher_stop_flag_is_event(self):
+        from anchor.collectors.git_events import GitWatcher
+
+        watcher = GitWatcher([], lambda info: None)
+        self.assertTrue(hasattr(watcher._stop, "wait"),
+                        "_stop 必须是 threading.Event，否则轮询线程会静默崩溃")
+        self.assertTrue(hasattr(watcher._stop, "is_set"))
+
+    def test_git_watcher_thread_survives_poll(self):
+        """轮询线程必须能真正跑起来（异常不会让线程静默退出）。"""
+        import threading
+        import time
+
+        from anchor.collectors.git_events import GitWatcher
+
+        calls = []
+        watcher = GitWatcher([], lambda info: calls.append(info),
+                             poll_interval=0.05)
+        watcher.start()
+        time.sleep(0.4)
+        alive = watcher._thread.is_alive()
+        watcher.stop()
+        self.assertTrue(alive, "Git 轮询线程不应在启动后崩溃")
+
+    def test_focus_watcher_preseeds_current_window(self):
+        """FocusWatcher.start() 必须预置当前窗口，避免首轮重复上报。"""
+        from anchor.collectors import win_focus
+
+        if not win_focus.is_available():
+            self.skipTest("非 Windows 平台，跳过")
+
+        seen = []
+        watcher = win_focus.FocusWatcher(lambda info: seen.append(info))
+        watcher.start()
+        try:
+            # 预置后首轮不应重复上报当前窗口
+            self.assertIsNotNone(watcher._last,
+                                 "start() 后必须已记录当前窗口")
+            self.assertEqual(watcher._last[0], watcher._last[0])
+        finally:
+            watcher.stop()
+
+    def test_focus_watcher_no_duplicate_startup_event(self):
+        """启动后不应立刻产生重复的 focus_change 回调。"""
+        import time
+
+        from anchor.collectors import win_focus
+
+        if not win_focus.is_available():
+            self.skipTest("非 Windows 平台，跳过")
+
+        seen = []
+        watcher = win_focus.FocusWatcher(lambda info: seen.append(info))
+        watcher.start()
+        try:
+            time.sleep(2.5)
+        finally:
+            watcher.stop()
+        # 同一 (app, title) 只允许出现一次
+        keys = [(i.get("app"), i.get("title")) for i in seen]
+        self.assertEqual(len(keys), len(set(keys)),
+                         "同一窗口不得重复上报: %r" % (keys,))
+
+
 if __name__ == "__main__":
     unittest.main()

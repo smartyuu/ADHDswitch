@@ -8,6 +8,7 @@ from __future__ import print_function
 
 import os
 import subprocess
+import threading
 import time
 
 
@@ -54,24 +55,23 @@ class GitWatcher(object):
         self.on_change = on_change
         self.poll_interval = poll_interval
         self._last_head = {}
-        self._stop = False
+        # 用 Event 而不是 bool：轮询线程要用 wait() 做可中断休眠，
+        # 用 bool 会抛 AttributeError 并让整个 Git 采集线程静默死掉。
+        self._stop = threading.Event()
 
     def start(self):
-        import threading
-
+        self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="anchor-git")
         self._thread.daemon = True
         self._thread.start()
         return True
 
     def stop(self):
-        self._stop = True
+        self._stop.set()
 
     # ------------------------------------------------------------------
     def _run(self):
-        import threading
-
-        while not self._stop:
+        while not self._stop.is_set():
             try:
                 self.poll()
             except Exception as exc:  # pragma: no cover
