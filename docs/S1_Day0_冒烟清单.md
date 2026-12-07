@@ -11,27 +11,50 @@
 
 | 档案 | 说明 | 内容是否出网 |
 |---|---|---|
-| `local` | 本地 Ollama（`http://localhost:11434/v1`） | **否** |
+| `local` | 本地 Ollama（`http://localhost:11434`） | **否** |
 | `cloud` | 云端 API key | 是（已脱敏） |
 
 本轮用 `local`（隐私优先，且不受额度限制）。
 
+### ✅ 本机已就绪（2026-12-07 装好并验证）
+
+| 项 | 值 |
+|---|---|
+| Ollama | `C:\Users\Administrator\AppData\Local\Programs\Ollama\ollama.exe` |
+| 模型 | `qwen2.5:7b`（4.36 GB） |
+| 端点 | `http://localhost:11434` |
+
+Ollama 装完会自启（托盘图标）。确认：
+
 ```powershell
 cd E:\yzh_project\adhdswitch
-.\anchor.ps1 local status        # 确认端点通
+.\anchor.ps1 local llm-check     # 期望：模型列表 ✓ + 推理请求 ✓
 ```
 
-若报「端点不可达」：
+**若 Ollama 没起**（重启电脑后可能要重新拉起）：
 
 ```powershell
-# Ollama 没起
-ollama serve
-# 模型没下
-ollama pull qwen2.5:7b
+& "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe" serve
 ```
+
+> ⚠️ `anchor.ps1` 的 base url **不要带 `/v1`**（脚本里已处理）。
+> 客户端自己会拼 `/v1/messages`，写成 `/v1` 会变成 `/v1/v1` → 404。
 
 > 卡片压缩走的是**后台线程 + 本地缓存**，所以即使 Ollama 临时挂了，
 > 也会降级成纯规则模板卡，**不会中断采集**。
+
+### 隐私行为说明（已验证）
+
+`privacy.allow_upload` 管的是「内容会不会离开这台机器」：
+
+| 场景 | 结果 |
+|---|---|
+| local + 回环地址 + `allow_upload=false` | ✅ 放行（内容不出网） |
+| local + 非回环地址 + `allow_upload=false` | ⛔ 降级为模板卡 |
+| cloud + `allow_upload=false` | ⛔ 降级为模板卡 |
+| cloud + `allow_upload=true` | ✅ 调用 |
+
+验证脚本：`python scripts\privacy_gate_check.py`
 
 ---
 
@@ -134,6 +157,51 @@ python scripts\smoke_test.py
 
 > 注意：冒烟脚本的重复检查**只统计本次运行新增**的事件，
 > 不会因为历史遗留数据误报。
+
+### 额外验收：A1/A2 臂的卡片能不能正常生成（**重要**）
+
+A0 臂不出卡，所以冒烟当天**测不到**卡片链路。
+在进入正式试验前，必须单独验一次 —— 否则 D8 换到 A1 才发现卡片出不来，
+前 7 天的数据就白等了。
+
+```powershell
+# 临时切到 A1（固定提示），跑 10 分钟左右，然后 Ctrl+C
+python -m anchor.cli regime fixed
+.\anchor.ps1 local daemon --watch E:\yzh_project\adhdswitch
+```
+
+切走后（去别的窗口待够 180 秒）再切回来，应该看到卡片提示。
+
+收工后检查：
+
+```powershell
+python -m anchor.cli cards
+```
+
+期望看到卡片，且：
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 卡片数 | ≥ 1 |
+| `method` | `llm:json`（**不是** `template`） |
+| `degraded` | 0 |
+| 正文 | 三段齐全：卡点 / 已尝试 / 恢复第一步 |
+| `llm_calls` 记录 | ≥ 1 条，`prompt_version` / `raw_output` / `latency_ms` 都有值 |
+
+一键跑完整验证（用真实 Ollama 跑一遍主链路）：
+
+```powershell
+python scripts\real_flow_e2e.py
+```
+
+期望：`真实端点主链路全部通过 ✓`
+
+验完记得切回 A0：
+
+```powershell
+python -m anchor.cli regime off
+python -m anchor.cli privacy wipe
+```
 
 ---
 
