@@ -96,6 +96,12 @@ class LLMClient(object):
             or ""
         ).rstrip("/")
 
+        # 去掉结尾的 /v1 —— 本客户端自己会拼 /v1/messages 与 /v1/models。
+        # 用户在配置里写 ".../v1"（Ollama 文档的写法）时，
+        # 不去重就会变成 /v1/v1/messages → 404，且很难看出原因。
+        if self.base_url.endswith("/v1"):
+            self.base_url = self.base_url[:-len("/v1")].rstrip("/")
+
         key_env = seal_cfg.get("llm_api_key_env", "ANCHOR_LLM_API_KEY")
         self.api_key = (
             os.environ.get(key_env)

@@ -428,6 +428,49 @@ class TestDegradationContract(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+class TestLLMClientEndpoint(unittest.TestCase):
+    """端点 URL 拼接。
+
+    回归：配置里写 http://host:port/v1（Ollama 文档的写法）时，
+    客户端自己又拼 /v1/messages → /v1/v1/messages → 404，
+    表现为「端点形态正常但推理 404」，很难定位。
+    """
+
+    def _client(self, base_url):
+        from anchor.pipeline.llm_client import LLMClient
+
+        cfg = {"seal": {"llm_base_url": base_url, "llm_api_key_env": "X"}}
+        return LLMClient(cfg)
+
+    def test_v1_suffix_is_deduplicated(self):
+        client = self._client("http://localhost:11434/v1")
+        self.assertEqual(client.base_url, "http://localhost:11434")
+
+    def test_bare_host_is_unchanged(self):
+        client = self._client("http://localhost:11434")
+        self.assertEqual(client.base_url, "http://localhost:11434")
+
+    def test_trailing_slash_is_stripped(self):
+        client = self._client("http://localhost:11434/")
+        self.assertEqual(client.base_url, "http://localhost:11434")
+
+    def test_v1_with_trailing_slash(self):
+        client = self._client("http://localhost:11434/v1/")
+        self.assertEqual(client.base_url, "http://localhost:11434")
+
+    def test_paths_are_not_doubled(self):
+        from anchor.pipeline.llm_client import (
+            SHAPE_ANTHROPIC, SHAPE_OPENAI,
+        )
+
+        for base in ("http://localhost:11434/v1", "http://localhost:11434"):
+            client = self._client(base)
+            for shape in (SHAPE_ANTHROPIC, SHAPE_OPENAI):
+                url = client._url(shape)
+                self.assertNotIn("/v1/v1/", url, "URL 不能出现重复的 /v1")
+
+
+# --------------------------------------------------------------------------
 class TestCollectorDefects(unittest.TestCase):
     """回归 24 小时冒烟中发现的两处采集缺陷。
 

@@ -34,7 +34,7 @@ function Show-Status {
     Write-Host '=== Anchor 端点档案 ===' -ForegroundColor Cyan
     Write-Host ''
     Write-Host '可用档案：'
-    Write-Host '  local  -> 本地端点 (默认 http://localhost:11434/v1)'
+    Write-Host '  local  -> 本地端点 (默认 http://localhost:11434)'
     Write-Host '          seal.llm_mode=local, allow_upload=false (内容不出网)'
     Write-Host '  cloud  -> 云端 API key (读 ANCHOR_LLM_API_KEY / ANTHROPIC_AUTH_TOKEN)'
     Write-Host '          seal.llm_mode=cloud, 需要 ANCHOR_ALLOW_UPLOAD=1 才会发送上下文'
@@ -55,7 +55,10 @@ function Show-Status {
 switch ($Profile) {
     'local' {
         $env:ANCHOR_LLM_MODE = 'local'
-        $env:ANCHOR_LLM_BASE_URL = 'http://localhost:11434/v1'
+        # 注意：**不要**带 /v1 后缀。
+        # LLMClient 自己会拼 /v1/messages 与 /v1/models，
+        # 这里再带一次会变成 /v1/v1/... → 404。
+        $env:ANCHOR_LLM_BASE_URL = 'http://localhost:11434'
         $env:ANCHOR_LLM_MODEL = 'qwen2.5:7b'
         # 本地端点也**不出网**（隐私优先）
         $env:ANCHOR_ALLOW_UPLOAD = '0'
