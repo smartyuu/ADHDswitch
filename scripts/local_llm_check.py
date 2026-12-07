@@ -87,6 +87,10 @@ def run(base_url, tmpdir):
     cfg.set_path("seal.llm_mode", "local")
     cfg.set_path("seal.llm_base_url", base_url)
     cfg.set_path("seal.llm_model", "qwen2.5:7b")
+    # 显式指定 key 环境变量名并给值 —— 不依赖调用方环境里
+    # 残留的 ANCHOR_LLM_API_KEY / ANTHROPIC_* ，否则行为不可预期。
+    cfg.set_path("seal.llm_api_key_env", "ANCHOR_LOCAL_STUB_KEY")
+    os.environ["ANCHOR_LOCAL_STUB_KEY"] = "stub-key"
     cfg.set_path("privacy.allow_upload", True)
 
     db = Database(os.path.join(tmpdir, "l.db"))

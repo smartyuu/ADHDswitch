@@ -9,6 +9,7 @@
 from __future__ import print_function
 
 import hashlib
+import os
 import re
 import time
 
@@ -97,14 +98,43 @@ class PrivacyFilter(object):
         return events
 
     # ------------------------------------------------------------------
-    def prepare_for_llm(self, payload):
-        """LLM 调用前的最后一道闸：若未授权出网则直接拒绝。"""
+    def prepare_for_llm(self, payload, mode=None):
+        """LLM 调用前的最后一道闸：若未授权出网则直接拒绝。
+
+        **本地端点不算出网。**
+        `allow_upload` 管的是「内容会不会离开这台机器」，
+        而本地 Ollama / LM Studio 的内容根本不出网。
+        如果这里一刀切，本地模式也会被拦下，
+        卡片会静默降级成模板卡 —— A1/A2 臂拿到的就不是真卡片了。
+
+        所以按端点性质区分：
+        - mode == "local"（回环地址）→ 放行，内容不出网
+        - mode == "cloud"            → 必须显式 allow_upload
+        """
+        if mode == "local" and self._is_loopback():
+            return payload
         if not self.allow_upload:
             raise PermissionError(
                 "未开启 privacy.allow_upload，拒绝任何出网调用。"
                 "如需使用云端压缩，请设置 ANCHOR_ALLOW_UPLOAD=1 或在 config.yaml 中开启。"
             )
         return payload
+
+    def _is_loopback(self):
+        """LLM 端点是否指向本机回环地址。"""
+        try:
+            from urllib.parse import urlsplit
+
+            base = (self.cfg.get_path("seal.llm_base_url", "") or "")
+            if not base:
+                base = os.environ.get("ANCHOR_LLM_BASE_URL", "") or ""
+            base = base.strip()
+            if not base:
+                return False
+            host = urlsplit(base).hostname or ""
+            return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+        except Exception:
+            return False
 
     def _audit(self, action, kind=None):
         self.audit.append({

@@ -172,7 +172,7 @@ class CardCompressor(object):
     def _llm_compress(self, pack):
         """走 LLM，逐级降级。"""
         payload = json.dumps(pack, ensure_ascii=False, indent=1)
-        payload = self.privacy.prepare_for_llm(payload)
+        payload = self.privacy.prepare_for_llm(payload, mode=self.mode)
 
         issues = []
         latency_ms = 0
@@ -307,6 +307,12 @@ class CardCompressor(object):
     # ------------------------------------------------------------------
     def _make_card(self, fields, fidelity, method, issues, latency_ms):
         """组装最终卡片。"""
+        fields = dict(fields)
+        # 三段固定结构：即使 LLM 没给「已尝试」也要保留这一段。
+        # 与模板卡路径保持一致 —— 卡片是固定 schema，
+        # 字段缺失会让下游解析与统计口径不一致。
+        if not fields.get(TRIED):
+            fields[TRIED] = ["无记录"]
         body = fields_to_body_md(fields)
         if len(body) > MAX_BODY_CHARS:
             # 正文过长 → 再截一轮（保证展示时不超过三行）

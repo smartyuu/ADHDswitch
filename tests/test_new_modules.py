@@ -471,6 +471,52 @@ class TestLLMClientEndpoint(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+class TestCardSchemaIsFixed(unittest.TestCase):
+    """卡片必须是固定的三段结构 —— 无论 LLM 还是模板。
+
+    回归：LLM 路径下模型若省略「tried」，正文就会缺「已尝试」这一段，
+    而模板卡路径会强制补上「无记录」。
+    两条路径口径不一致 → 下游按三段解析会拿到不同结构。
+    """
+
+    def test_llm_card_always_has_three_sections(self):
+        from anchor.pipeline.compress import CardCompressor
+
+        cfg = {"seal": {"llm_mode": "none"}}
+        compressor = CardCompressor(cfg)
+        # 直接调 _make_card，绕过 LLM
+        card = compressor._make_card(
+            {"current_point": "在改 trl.py", "next_step": "打开 trl.py"},
+            fidelity=1.0, method="llm:json", issues=[], latency_ms=1)
+        body = card["body_md"]
+        for section in ("卡点", "已尝试", "恢复第一步"):
+            self.assertIn(section, body,
+                          "LLM 卡缺段落「%s」: %s" % (section, body))
+        self.assertEqual(card["fields"].get("tried"), ["无记录"])
+
+    def test_template_card_also_has_three_sections(self):
+        from anchor.pipeline.compress import CardCompressor
+
+        cfg = {"seal": {"llm_mode": "none"}}
+        compressor = CardCompressor(cfg)
+        pack = {
+            "episode": {"workspace_key": "repo:p", "started_at": 0,
+                        "ended_at": 100, "duration_sec": 100},
+            "files": [{"path": "E:/w/p/a.py", "basename": "a.py",
+                       "mtime": 100, "lines": 10}],
+            "git": {"commits": [], "uncommitted": {"count": 2}},
+            "web": [], "voice_notes": [],
+            "editor": {"path": "E:/w/p/a.py", "line": 7},
+            "app_sequence": [{"app": "code"}],
+            "evidence_ids": [1],
+        }
+        body = compressor.template_card(pack)["body_md"]
+        for section in ("卡点", "已尝试", "恢复第一步"):
+            self.assertIn(section, body,
+                          "模板卡缺段落「%s」: %s" % (section, body))
+
+
+# --------------------------------------------------------------------------
 class TestCollectorDefects(unittest.TestCase):
     """回归 24 小时冒烟中发现的两处采集缺陷。
 
@@ -546,6 +592,55 @@ class TestCollectorDefects(unittest.TestCase):
         keys = [(i.get("app"), i.get("title")) for i in seen]
         self.assertEqual(len(keys), len(set(keys)),
                          "同一窗口不得重复上报: %r" % (keys,))
+
+
+# --------------------------------------------------------------------------
+class TestPrivacyGateLocalEndpoint(unittest.TestCase):
+    """隐私闸门必须区分「本地端点」与「真正出网」。
+
+    回归：allow_upload 管的是「内容会不会离开这台机器」。
+    本地 Ollama 的内容根本不出网，如果一刀切拦下，
+    local 模式也会被拦 → 卡片静默降级成模板卡 →
+    A1/A2 臂拿到的不是真卡片，整个实验臂失效且**没有任何报错**。
+    """
+
+    def _filter(self, base_url, allow_upload):
+        from anchor.storage.privacy import PrivacyFilter
+
+        cfg = {
+            "seal": {"llm_base_url": base_url},
+            "privacy": {"allow_upload": allow_upload, "blacklist": [],
+                        "redact_patterns": []},
+        }
+        return PrivacyFilter(cfg)
+
+    def test_local_loopback_is_allowed(self):
+        for host in ("http://localhost:11434", "http://127.0.0.1:11434",
+                     "http://[::1]:11434"):
+            flt = self._filter(host, False)
+            self.assertIsNotNone(
+                flt.prepare_for_llm("x", mode="local"),
+                "本地回环端点不该被隐私闸门拦下: %s" % host)
+
+    def test_local_non_loopback_is_blocked(self):
+        flt = self._filter("http://10.0.0.5:11434", False)
+        with self.assertRaises(PermissionError):
+            flt.prepare_for_llm("x", mode="local")
+
+    def test_cloud_is_blocked_without_allow_upload(self):
+        flt = self._filter("http://localhost:11434", False)
+        with self.assertRaises(PermissionError):
+            flt.prepare_for_llm("x", mode="cloud")
+
+    def test_cloud_is_allowed_with_allow_upload(self):
+        flt = self._filter("http://example.com", True)
+        self.assertIsNotNone(flt.prepare_for_llm("x", mode="cloud"))
+
+    def test_mode_none_still_blocks(self):
+        """未指定模式时按最保守处理。"""
+        flt = self._filter("http://localhost:11434", False)
+        with self.assertRaises(PermissionError):
+            flt.prepare_for_llm("x")
 
 
 if __name__ == "__main__":

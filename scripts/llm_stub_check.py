@@ -98,9 +98,13 @@ def main():
             "llm_mode": "local", "llm_model": "stub",
             "llm_base_url": "http://127.0.0.1:%d/v1" % port,
             "llm_timeout_sec": 10,
+            # 显式指定 key 环境变量名，并保证它有值 ——
+            # 否则调用方环境里残留的 ANTHROPIC_* 变量会让行为不可预期。
+            "llm_api_key_env": "ANCHOR_STUB_KEY",
         },
         "privacy": {"allow_upload": True, "blacklist": [], "redact_patterns": []},
     }
+    os.environ["ANCHOR_STUB_KEY"] = "stub-key"
     privacy = PrivacyFilter(cfg)
     compressor = CardCompressor(cfg, privacy)
 
@@ -129,6 +133,10 @@ def main():
     print("\n[4] 出网闸门")
     cfg2 = dict(cfg)
     cfg2["privacy"] = {"allow_upload": False, "blacklist": [], "redact_patterns": []}
+    # 用**非回环**地址，否则本地端点豁免规则会让闸门永远不触发。
+    # 192.0.2.x 是 RFC 5737 保留的文档用网段，不会真的发出去。
+    cfg2["seal"] = dict(cfg["seal"])
+    cfg2["seal"]["llm_base_url"] = "http://192.0.2.1:9/v1"
     compressor2 = CardCompressor(cfg2, PrivacyFilter(cfg2))
     # P2 修复：未授权出网**不能**抛 PermissionError 上来 ——
     # 抛出去会让整张卡片消失，A1/A2 臂没有提示可发，实验直接崩。
@@ -140,6 +148,18 @@ def main():
     check("降级原因已记录", "upload_not_allowed" in (card2.get("issues") or []),
           str(card2.get("issues")))
     check("降级卡仍可交付", bool(card2.get("body_md")))
+
+    print("\n[5] 本地回环豁免（内容不出网，不该被拦）")
+    cfg3 = dict(cfg)
+    cfg3["privacy"] = {"allow_upload": False, "blacklist": [], "redact_patterns": []}
+    cfg3["seal"] = dict(cfg["seal"])
+    cfg3["seal"]["llm_base_url"] = "http://127.0.0.1:%d/v1" % port
+    compressor3 = CardCompressor(cfg3, PrivacyFilter(cfg3))
+    MODE["response"] = "grounded"   # 复位：否则沿用 [3] 的 garbage 降级
+    card3 = compressor3.compress(PACK)
+    check("本地端点未被隐私闸门误拦",
+          str(card3.get("method", "")).startswith("llm"),
+          card3.get("method", ""))
 
     server.shutdown()
     print()
