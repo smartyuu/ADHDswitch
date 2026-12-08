@@ -13,6 +13,7 @@
 
 from __future__ import print_function
 
+import datetime
 import json
 import os
 import signal
@@ -68,6 +69,8 @@ class AnchorDaemon(object):
         self.editor_states = EditorStateCollector([os.getcwd()])
 
         self.watch_paths = watch_paths or self._default_watch_paths()
+        if watch_paths:
+            self.watch_paths = self._resolve_watch_paths(watch_paths)
         self.aw = None
         self.focus = None
         self.fs_watcher = None
@@ -77,6 +80,8 @@ class AnchorDaemon(object):
         self._pending_cards = []
         self.notifier = None
         self._tray_app = None
+        # 跨天检测：用于在 00:00 自动结算前一天的账本
+        self._current_day = time.strftime("%Y-%m-%d")
 
         # --- 主链路：断点封存 → 卡片生成 → 切回唤醒 ---
         self.flow = AnchorFlow(self.cfg, self.db,
@@ -94,20 +99,55 @@ class AnchorDaemon(object):
         return WorkspaceClassifier(self.cfg)
 
     def _default_watch_paths(self):
-        """默认监听目录：当前工作区 + 常见代码目录。"""
+        """默认监听目录：当前工作区 + 常见代码目录 + scope 登记的项目。
+
+        scope.projects 是**关键** —— 用户在多个项目间切换是
+        「跨任务切换」最典型的形态，而这些项目目录如果不在监听范围内，
+        文件产出事件就采不到，对应的 episode 不会被封存，
+        TRL 也就无从计算。
+        """
         paths = [os.getcwd()]
         home = os.path.expanduser("~")
         for candidate in ("Documents", "Desktop", "code", "projects", "workspace"):
             full = os.path.join(home, candidate)
             if os.path.isdir(full):
                 paths.append(full)
+
+        # scope 登记的项目目录（配置在 config.yaml 的 scope.projects）
+        for project in (self.cfg.get_path("scope.projects", []) or []):
+            full = project.get("path") if isinstance(project, dict) else project
+            if full:
+                paths.append(full)
+
         seen, unique = set(), []
         for path in paths:
             real = os.path.abspath(path)
             if real not in seen and os.path.isdir(real):
                 seen.add(real)
                 unique.append(real)
-        return unique[:5]
+        return unique[:12]
+
+    def _resolve_watch_paths(self, extra=None):
+        """合并监听目录：默认 ∪ scope.projects ∪ 命令行显式指定。
+
+        **为什么是合并而不是覆盖**：命令行 `--watch` 传入的是「额外要监听的目录」，
+        如果它替换掉默认列表，用户就听不到 Documents/Desktop 与
+        scope 登记的其它项目 —— 而跨项目切换恰恰是本研究最关心的场景。
+        """
+        paths = list(self._default_watch_paths())
+        for path in (extra or []):
+            if path:
+                paths.append(path)
+        seen, unique = set(), []
+        for path in paths:
+            try:
+                real = os.path.abspath(path)
+            except Exception:
+                continue
+            if real not in seen and os.path.isdir(real):
+                seen.add(real)
+                unique.append(real)
+        return unique
 
     # ------------------------------------------------------------------
     def start(self):
@@ -170,14 +210,27 @@ class AnchorDaemon(object):
         print("[anchor] 文件监听已启动（快照轮询降级模式）")
 
     def _find_repos(self):
+        """找出监听目录下的 git 仓库。
+
+        有数量上限（默认 20）—— 大目录树全量 walk 很慢，
+        而计划任务启动时用户可能已经在等。超限时优先保留
+        scope 登记的项目（它们是用户真正在做的）。
+        """
         repos = []
+        seen = set()
+        limit = int(self.cfg.get_path("collect.max_git_repos", 20))
         for path in self.watch_paths:
             for dirpath, dirnames, _ in os.walk(path):
-                dirnames[:] = [d for d in dirnames if d.lower() != "node_modules"]
+                dirnames[:] = [d for d in dirnames
+                               if d.lower() not in ("node_modules", ".venv",
+                                                    "venv", "dist", "build")]
                 if ".git" in dirnames:
-                    repos.append(dirpath)
+                    real = os.path.abspath(dirpath)
+                    if real not in seen:
+                        seen.add(real)
+                        repos.append(dirpath)
                     dirnames[:] = []
-                    if len(repos) >= 10:
+                    if len(repos) >= limit:
                         return repos
         return repos
 
@@ -298,6 +351,7 @@ class AnchorDaemon(object):
                 if closed:
                     self._maybe_seal(closed)
                 self._flush_pending_cards()
+                self._check_day_rollover()
             except KeyboardInterrupt:
                 break
             except Exception as exc:  # pragma: no cover
@@ -305,6 +359,27 @@ class AnchorDaemon(object):
             self._stop.wait(interval)
         self.stop()
         print("[anchor] 守护进程已退出。")
+
+    def _check_day_rollover(self):
+        """跨天时自动结算前一天的产出账本（N4）。
+
+        作为开机自启常驻进程，用户不会记得手动跑 `report --write`。
+        没有这一步，vault/daily 会一直空着 —— 而 N4 的产出账本是
+        RQ4（H4b：降低「无产出感」）的核心数据源。
+        """
+        today = time.strftime("%Y-%m-%d")
+        if today == self._current_day:
+            return
+        yesterday = self._current_day
+        self._current_day = today
+        try:
+            base = datetime.datetime.strptime(yesterday, "%Y-%m-%d")
+            start = base.timestamp()
+            data = self.ledger.build(start, start + 86400)
+            path = self.ledger.write(data)
+            print("[anchor] 已结算 %s 的产出账本: %s" % (yesterday, path))
+        except Exception as exc:
+            print("[anchor] 日账本结算失败（已忽略）: %s" % exc)
 
     def _pull_activitywatch(self):
         """定期从 ActivityWatch 拉取窗口与浏览活动（补充 Win32 钩子拿不到的信息）。"""

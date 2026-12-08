@@ -65,6 +65,10 @@ DEFAULTS = {
         "voice_max_seconds": 15,
         # 轮询间隔（秒）
         "poll_interval": 5.0,
+        # 日志保留天数（按天切分，超期自动删除）
+        "log_keep_days": 14,
+        # 最多监听多少个 git 仓库（避免大目录树全量 walk 过慢）
+        "max_git_repos": 20,
     },
 
     # ---- 工作区归属与 episode 切分 ----

@@ -41,6 +41,67 @@ python -m anchor.cli cards
 | `vault/cards/` | Markdown 断点卡（真相来源，可手改） |
 | `vault/restore_scripts/` | N3 重建脚本（`.cmd` / `.ps1`） |
 
+### 2.1 开机自启（推荐：常驻采集）
+
+自采自启脚本会装一个 **Windows 计划任务**，登录时自动拉起 daemon：
+
+```powershell
+# 安装（并立即启动一次）
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1
+
+# 查看状态
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Status
+
+# 卸载
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Uninstall
+```
+
+**为什么是「仅在用户登录时运行」而不是 SYSTEM 账户**：
+计划任务若以 SYSTEM 或 Session 0 运行，就没有交互式桌面，
+`GetForegroundWindow()` 恒返回 0，窗口标题采集会退化到 Z 序启发式 ——
+而**窗口切换正是 TRL 的起点**，起点精度受损等于实验数据作废。
+所以任务主体设为当前用户的交互式会话。
+
+任务配置要点：
+
+| 项 | 值 | 理由 |
+|---|---|---|
+| 触发器 | 用户登录时 | 保证有交互式桌面 |
+| 主体 | 当前用户（Interactive） | 同上 |
+| 重启 | 异常退出后 1 分钟重启，最多 3 次 | 崩溃自愈 |
+| 并发 | `IgnoreNew` | 不启动第二个实例 |
+
+### 2.2 常驻运行的三个保障
+
+**① 单实例锁** —— 开机自启 + 手动启动可能撞车。两个 daemon 同时跑会
+**重复计数切换次数与 episode**，这会直接污染 TRL 数据；
+还会重复弹提示（用户会直接弃用）。
+
+```powershell
+# 手动启动第二个实例会被拦下
+python -m anchor.cli daemon
+# → [anchor] 已有另一个守护进程在运行（锁：logs\anchor.lock），本次退出。
+```
+
+锁文件在 `logs/anchor.lock`。调试时确实需要并发可加 `--no-lock`（不推荐）。
+
+**② 日志轮转** —— daemon 是长驻进程，日志按**天**切分（对齐研究数据的日期粒度），
+超过 `collect.log_keep_days`（默认 14 天）自动删除。
+
+```powershell
+# 看今天的日志
+Get-Content logs\anchor_2026-12-08.log -Tail 50
+```
+
+**③ 跨天自动结算账本** —— 00:00 时自动把前一天的产出账本写进 `vault/daily/`。
+作为常驻进程，用户不会记得手动跑 `report --write`；
+没有这一步，RQ4 的 H4b（降低「无产出感」）就拿不到数据源。
+
+> `--watch` 是**追加**而非替换：最终监听范围 = 默认路径（Documents/Desktop 等）
+> ∪ `scope.projects` 登记的项目 ∪ 命令行指定的目录。
+> 这点很重要 —— **跨项目切换**是本研究最关心的场景，
+> 而 `scope.projects` 里恰恰是用户真正在做的多个项目。
+
 ---
 
 ## 3. 命令参考
@@ -48,12 +109,15 @@ python -m anchor.cli cards
 | 命令 | 作用 |
 |---|---|
 | `daemon [--watch DIR ...] [--regime off\|fixed\|adaptive]` | 运行采集守护进程 |
+| `daemon --no-lock` | 跳过单实例锁（调试用；并发会污染指标） |
+| `daemon --no-log` | 不重定向到日志文件（前台调试用） |
 | `report [--day YYYY-MM-DD] [--write]` | 输出 TRL / 切换熵 / 提示剂量 / 产出账本 |
 | `cards [--limit N]` | 列出最近断点卡 |
 | `seal` | 手动封存当前工作区（生成一张卡） |
 | `accept <card_id> [--run]` | 采纳卡片 → 生成重建脚本（`--run` 直接执行） |
 | `status` | 数据库 / 配置 / 计数概览 |
 | `regime off\|fixed\|adaptive` | 切换实验臂（写进 settings，下次启动生效） |
+| `mode baseline\|static_card\|adaptive_card` | 切换实验臂（决定「有没有卡片」） |
 | `privacy wipe [--before N]` | 清空全部 / 仅保留最近 N 天 |
 | `privacy retention` | 立即执行留存降级策略 |
 | `privacy audit` | 查看隐私审计摘要（只记类型，不记内容） |
@@ -347,7 +411,7 @@ A: `python -m anchor.cli regime off`。
 ## 10. 开发
 
 ```powershell
-# 单元测试（140 个）
+# 单元测试（154 个）
 python -m unittest discover -s tests
 
 # 端到端验证（合成数据跑通全链路）
@@ -359,6 +423,11 @@ python scripts/verify_cloud_seal.py
 
 # 模型选型对比（延迟 / token / 保真度）
 python scripts/llm_cost_bench.py
+
+# 开机自启（安装 / 状态 / 卸载）
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Status
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Uninstall
 
 # 生成模拟数据
 python scripts/simulate.py --hours 8
@@ -400,6 +469,7 @@ adhdswitch/
 │   │   ├── db.py              SQLite 存储层
 │   │   ├── privacy.py         脱敏 / 语境完整性 / 出网闸门
 │   │   └── vault.py           Markdown 卡片 + 重建脚本
+│   ├── logging_setup.py       日志轮转 + 单实例锁（常驻运行保障）
 │   └── ui/                    托盘 UI（待实现）
 ├── config/config.yaml
 ├── scripts/
@@ -410,9 +480,14 @@ adhdswitch/
 │   ├── llm_check.py           LLM 端点诊断
 │   ├── llm_probe.py           单端点形态探测
 │   ├── llm_matrix.py          模型 × 形态 矩阵
-│   └── llm_variants.py        请求变体穷举
-├── tests/test_anchor.py
+│   ├── llm_variants.py        请求变体穷举
+│   ├── llm_cost_bench.py      模型选型对比（延迟/token/保真度）
+│   ├── verify_cloud_seal.py   真实端点封存链路验证
+│   └── install_autostart.ps1  开机自启（Windows 计划任务）
+├── tests/
+│   ├── test_anchor.py         指标与主链路测试
+│   └── test_persistence.py    日志轮转 / 单实例锁 / 监听路径合并
 ├── data/                      SQLite（gitignore）
 ├── vault/                     卡片与账本（gitignore）
-└── logs/
+└── logs/                      运行日志 + 锁文件（gitignore）
 ```

@@ -18,7 +18,7 @@ import os
 import sys
 import time
 
-from .config import get_config
+from .config import get_config, LOG_DIR
 from .metrics.entropy import entropy_by_duration, switch_count
 from .metrics.joint import anchor_trl_summary, joint_context_metrics, trl_multi_summary
 from .metrics.trl import daily_trl_report, load_events
@@ -50,6 +50,31 @@ def _fmt_sec(value):
 def cmd_daemon(args):
     from .daemon import AnchorDaemon, install_signal_handlers
 
+    cfg = get_config()
+
+    # --- 单实例守卫 ---
+    # 开机自启 + 手动启动可能撞车。两个进程同时跑会重复计数切换与 episode，
+    # 这对 TRL 实验是致命的（指标会被污染）。
+    lock = None
+    if not getattr(args, "no_lock", False):
+        from .logging_setup import SingleInstanceLock
+
+        lock = SingleInstanceLock(os.path.join(LOG_DIR, "anchor.lock"))
+        if not lock.acquire():
+            print("[anchor] 已有另一个守护进程在运行（锁：%s），本次退出。"
+                  % lock.path)
+            return 0
+
+    # --- 日志轮转 ---
+    logger = None
+    if not getattr(args, "no_log", False):
+        from .logging_setup import RotatingLogger
+
+        logger = RotatingLogger(
+            LOG_DIR, keep_days=int(cfg.get_path("collect.log_keep_days", 14)))
+        path = logger.start()
+        print("[anchor] 日志文件: %s" % path)
+
     daemon = AnchorDaemon(watch_paths=args.watch or None)
     install_signal_handlers(daemon)
     daemon.start()
@@ -58,7 +83,13 @@ def cmd_daemon(args):
         # 持久化，重启后仍生效（N-of-1 实验臂切换需要跨会话一致）
         daemon.db.set_setting("regime", args.regime)
         print("[anchor] regime = %s" % args.regime)
-    daemon.run()
+    try:
+        daemon.run()
+    finally:
+        if logger is not None:
+            logger.stop()
+        if lock is not None:
+            lock.release()
     return 0
 
 
@@ -447,6 +478,10 @@ def main(argv=None):
     p = sub.add_parser("daemon", help="运行采集守护进程")
     p.add_argument("--watch", nargs="*", help="额外监听的目录")
     p.add_argument("--regime", choices=["off", "fixed", "adaptive"])
+    p.add_argument("--no-lock", action="store_true",
+                   help="跳过单实例锁（调试用；并发会污染指标）")
+    p.add_argument("--no-log", action="store_true",
+                   help="不重定向到日志文件（前台调试用）")
     p.set_defaults(func=cmd_daemon)
 
     p = sub.add_parser("report", help="生成指标报告")
