@@ -108,6 +108,7 @@ class LLMClient(object):
             or os.environ.get("ANTHROPIC_AUTH_TOKEN")
             or os.environ.get("ANTHROPIC_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
+            or self._read_key_file()
             or ""
         )
 
@@ -118,9 +119,27 @@ class LLMClient(object):
             or "claude-sonnet-5-5"
         )
 
-    # ------------------------------------------------------------------
+        # 端点形态：auto（默认，按 anthropic→openai 顺序试探）
+        # / openai / anthropic。有些网关两种形态都支持，但只有 OpenAI 形态
+        # 接受 `thinking` 开关 —— 对带 reasoning 的模型（deepseek/glm/qwen）
+        # 这是掐掉思考 token、压延迟与成本的关键。
+        shape_pref = (
+            seal_cfg.get("llm_shape")
+            or os.environ.get("ANCHOR_LLM_SHAPE")
+            or "auto"
+        ).lower()
+
+        # 关闭 reasoning：仅对已知会思考的模型族生效，
+        # 因为 `thinking` 字段对普通模型（如 gpt-4o-mini）会直接 400。
+        self.disable_thinking = bool(
+            seal_cfg.get("llm_disable_thinking", True))
+
+        # ------------------------------------------------------------------
         self.timeout = timeout or float(seal_cfg.get("llm_timeout_sec", 30))
-        self.shape = shape or SHAPE_NONE
+        if shape_pref in (SHAPE_OPENAI, SHAPE_ANTHROPIC):
+            self.shape = shape_pref
+        else:
+            self.shape = shape or SHAPE_NONE
         self._available_models = None
         self._temp_restricted = None
         self._temp_restricted_model = None
@@ -199,11 +218,48 @@ class LLMClient(object):
             if system:
                 payload["messages"] = ([{"role": "system", "content": system}]
                                        + messages)
+        # 关闭 reasoning：带思考的模型（deepseek / glm / qwen 系）
+        # 默认会烧掉大量 reasoning token —— 既拖慢延迟又推高成本，
+        # 而断点卡是「抽取式」任务，不需要思考。
+        # 注意：对不支持该字段的模型（如 gpt-4o-mini）传 thinking 会直接 400，
+        # 所以只对已知会思考的模型族下发。
+        if (shape == SHAPE_OPENAI and self.disable_thinking
+                and self._supports_thinking_switch()):
+            payload["thinking"] = {"type": "disabled"}
         # 某些新模型（如 claude-sonnet-5-x）只接受默认 temperature，
         # 传了反而 400。默认不传，需要时由调用方显式开启。
         if temperature is not None and not self._default_temperature_only():
             payload["temperature"] = temperature
         return payload
+
+    def _read_key_file(self):
+        """从本地密钥文件读取 API key。
+
+        为什么不直接把 key 写进 config.yaml —— 那个文件是 **git 跟踪**的，
+        key 一旦提交就等于公开泄露。密钥单独放
+        `~/.anchor/llm_key`（用户目录，不进版本库），优先级低于环境变量。
+        """
+        import os as _os
+
+        path = _os.path.join(_os.path.expanduser("~"), ".anchor", "llm_key")
+        try:
+            if _os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as handle:
+                    key = handle.read().strip()
+                return key
+        except Exception:
+            pass
+        return ""
+
+    def _supports_thinking_switch(self):
+        """该模型是否需要 `thinking: {type: disabled}` 才不产生 reasoning token。
+
+        只对已知会思考的模型族下发 —— 其它模型收到这个字段会 400。
+        """
+        name = (self.model or "").lower()
+        if "deepseek" in name or "glm" in name or "qwen" in name:
+            return True
+        return False
 
     def _default_temperature_only(self):
         """检测该模型是否只接受默认 temperature。
@@ -227,6 +283,12 @@ class LLMClient(object):
 
         candidates = [shape] if shape else (
             [self.shape] if self.shape != SHAPE_NONE else [])
+        # auto 模式下把 OpenAI 形态放前面：
+        # 现在很多网关同时支持两种形态，而只有 OpenAI 形态能下发
+        # `thinking: {type:'disabled'}` 来掐掉 reasoning token。
+        # Anthropic 形态仍作为回退保留。
+        if not shape and self.shape == SHAPE_NONE:
+            candidates = [SHAPE_OPENAI, SHAPE_ANTHROPIC]
         candidates += [s for s in (SHAPE_ANTHROPIC, SHAPE_OPENAI)
                        if s not in candidates]
 

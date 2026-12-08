@@ -162,6 +162,13 @@ DEFAULTS = {
         "llm_base_url": "",
         "llm_api_key_env": "ANCHOR_LLM_API_KEY",
         "llm_timeout_sec": 30,
+        # 端点形态：auto | openai | anthropic
+        # auto = 先试 OpenAI 形态（能用 `thinking:disabled` 关掉 reasoning），
+        # 失败再回退 Anthropic 形态。
+        "llm_shape": "auto",
+        # 对带 reasoning 的模型族（deepseek/glm/qwen）下发 thinking:disabled，
+        # 避免为「抽取式」任务烧思考 token（延迟与成本）。
+        "llm_disable_thinking": True,
         # 单张卡片最多包含的文件条目数
         "max_files": 10,
         "max_urls": 8,
@@ -258,6 +265,7 @@ def _apply_env(overrides):
         "ANCHOR_LLM_MODE": ("seal", "llm_mode"),
         "ANCHOR_LLM_MODEL": ("seal", "llm_model"),
         "ANCHOR_LLM_BASE_URL": ("seal", "llm_base_url"),
+        "ANCHOR_LLM_SHAPE": ("seal", "llm_shape"),
         "ANCHOR_ALLOW_UPLOAD": ("privacy", "allow_upload"),
         "ANCHOR_DAILY_BUDGET": ("scheduler", "daily_budget"),
     }

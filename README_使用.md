@@ -192,6 +192,59 @@ seal:
 **还要开 `privacy.allow_upload: true`** —— 这是硬闸门，默认关闭，
 未授权时任何出网调用都会抛 `PermissionError`。
 
+#### key 放哪里（重要）
+
+**不要把 key 写进 `config/config.yaml`** —— 那个文件是 git 跟踪的，
+提交即等于公开泄露。两种安全做法：
+
+| 方式 | 位置 | 说明 |
+| --- | --- | --- |
+| 环境变量 | `$env:ANCHOR_LLM_API_KEY` | 临时生效，不持久 |
+| 密钥文件 | `~/.anchor/llm_key` | 持久，只你可见，**不入库** |
+
+```powershell
+# 写密钥文件（注意用 UTF8 无 BOM，否则客户端读出来会带 BOM 报错）
+[IO.File]::WriteAllText("$env:USERPROFILE\.anchor\llm_key", "sk-...", (New-Object Text.UTF8Encoding $false))
+```
+
+个人端点配置放 `~/.anchor/config.yaml`（用户级，深度合并覆盖项目配置），
+项目 `config/config.yaml` 只留通用默认值。
+
+### 8.1.1 端点形态与 reasoning 开关
+
+| 配置 | 取值 | 说明 |
+| --- | --- | --- |
+| `seal.llm_shape` | `auto` / `openai` / `anthropic` | `auto` = 先试 OpenAI 形态，失败回退 Anthropic |
+| `seal.llm_disable_thinking` | `true` / `false` | 对 deepseek/glm/qwen 下发 `thinking: {type: disabled}` |
+
+**为什么需要 `llm_disable_thinking`**：带推理能力的模型（deepseek / glm / qwen）
+默认会烧大量 reasoning token。断点卡是**抽取式**任务（把轨迹压成三行），
+不需要思考，而这些 token 既拖延迟又推高成本。关掉后实测延迟从 ~2s 降到 ~0.8s。
+
+注意这个字段**只对已知会思考的模型族下发** —— 对 `gpt-4o-mini` 这类模型
+传 `thinking` 会直接 400。
+
+`auto` 形态把 OpenAI 放在前面，也是因为只有 OpenAI 形态能下发 `thinking`。
+
+### 8.1.2 模型选型（实测）
+
+澳门科大 openhub 网关实测（Windows / 断点卡压缩任务）：
+
+| 模型 | 延迟 | reasoning token | 保真度 | 备注 |
+| --- | --- | --- | --- | --- |
+| `deepseek-v4-flash` | **~1.0s** | 无 | 1.00 | **推荐**：最快、最省、输出质量好 |
+| `deepseek-v4-flash-0731` | ~2.2s | 无 | 1.00 | 同系列固定版本 |
+| `deepseek-v3.2` | ~1.1s | 0 | 0.50 | 输出退化成了套话，别用 |
+| `glm-4.7` | ~2.0s | 0 | 1.00 | 质量可以但更慢 |
+| `glm-4.7-flash` | ~48s | — | — | **极慢，排除** |
+| `gpt-4o-mini` | ~1.6s | 0 | 1.00 | 可用；注意不支持 `thinking` |
+
+复现：
+
+```powershell
+python scripts/llm_cost_bench.py
+```
+
 ### 8.2 诊断
 
 ```powershell
@@ -265,23 +318,47 @@ A: 你在服务 / 计划任务 / 无 RDP 会话下运行。此时 `GetForeground
 或装 ActivityWatch 把它设为主采集源。
 
 **Q: 没有生成任何卡片？**
-A: 检查 `episode.require_productive_event` —— 默认只给「有产出」的 episode 生成卡。
-用 `python -m anchor.cli seal` 手动封存一次看是否报错。
+A: 三个常见原因，按顺序查：
+
+1. **实验臂是 baseline**（最常见）。`baseline` 是纯观测臂，**不封存不出卡**。
+   查当前臂：`python -m anchor.cli mode show`；
+   切到能出卡的臂：`python -m anchor.cli mode adaptive_card`。
+   臂名持久化在数据库 `settings` 表里，**优先级高于 config.yaml** —— 
+   所以改了配置文件却没生效时，先查这里。
+2. `episode.require_productive_event` —— 默认只给「有产出」的 episode 生成卡。
+   用 `python -m anchor.cli seal` 手动封存一次看是否报错。
+3. 离开时长不够 —— `flow.leave_threshold_sec` 默认 180 秒，
+   切一下就切回来不会触发封存。
+
+**Q: 卡片一直是模板兜底（method=template）？**
+A: LLM 路径失败了。三个可能：
+
+- `privacy.allow_upload: false` → 云端被硬闸门拦下（会打印「未授权出网」）
+- 端点不可达 / key 失效 → 跑 `python -m anchor.cli llm-check` 诊断
+- 模型输出无法解析成 JSON → 看 `llm_calls.degrade_reason` 与 `issues`
 
 **Q: 想彻底关掉提示？**
 A: `python -m anchor.cli regime off`。
+注意 `regime` 只管「什么时候弹」，`mode` 管「有没有卡片」——
+想彻底静默要 `mode baseline`。
 
 ---
 
 ## 10. 开发
 
 ```powershell
-# 单元测试（40 个）
-python -m unittest discover -s tests   # 66 个
+# 单元测试（140 个）
+python -m unittest discover -s tests
 
 # 端到端验证（合成数据跑通全链路）
 python scripts/e2e_check.py             # 全链路
 python scripts/llm_e2e.py               # LLM 链路
+
+# 真实端点全链路（用真实网关跑一遍封存 → 出卡 → 落库）
+python scripts/verify_cloud_seal.py
+
+# 模型选型对比（延迟 / token / 保真度）
+python scripts/llm_cost_bench.py
 
 # 生成模拟数据
 python scripts/simulate.py --hours 8
