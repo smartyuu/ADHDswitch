@@ -20,10 +20,11 @@ episode:
 judge:
   llm_mode: none
 seal:
-  llm_mode: none
-  llm_model: claude-sonnet-5-5
-  llm_base_url: ''
+  llm_mode: cloud
+  llm_model: Qwen3.6-35B-A3B
+  llm_base_url: https://ai-apigateway.must.edu.mo/openhub
   llm_api_key_env: ANCHOR_LLM_API_KEY
+  llm_shape: openai
   max_files: 10
   max_urls: 8
   max_body_chars: 220
@@ -69,4 +70,5 @@ metrics:
 privacy:
   raw_retention_days: 30
   diff_retention_days: 7
-  allow_upload: false
+  # 云端 LLM 需要显式允许出网；内容在发送前会脱敏
+  allow_upload: true

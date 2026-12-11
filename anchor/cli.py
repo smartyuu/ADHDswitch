@@ -20,7 +20,7 @@ import time
 
 from .config import get_config, LOG_DIR
 from .metrics.entropy import entropy_by_duration, switch_count
-from .metrics.joint import anchor_trl_summary, joint_context_metrics, trl_multi_summary
+from .metrics.joint import anchor_trl_summary, fmt_duration, joint_context_metrics, trl_multi_summary
 from .metrics.trl import daily_trl_report, load_events
 from .pipeline.experiment import ExperimentMode
 from .pipeline.ledger import LedgerBuilder, nudge_stats

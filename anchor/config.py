@@ -154,6 +154,8 @@ DEFAULTS = {
         "implicit_adopt": True,
         # 切回时自动呈现卡片
         "show_on_wake": True,
+        # 同一卡片再次弹出的冷却（秒）
+        "popup_cooldown_sec": 600,
         # static_card 臂的固定触发间隔（秒）
         "static_trigger_sec": 300,
     },
@@ -203,6 +205,15 @@ DEFAULTS = {
         "high_entropy_threshold": 0.75,
         # 无产出判定阈值（秒）
         "nopro_threshold_sec": 300,
+        # --- 注意力漂移检测（ADHD 核心失效模式）---
+        # 切换熵达到此值且长时间无产出 → 弹一句微提醒
+        "drift_entropy_threshold": 0.6,
+        # 持续无产出多久算「漂移」
+        "drift_noro_sec": 300,
+        # 窗口内至少这么多次注意力切换才判定
+        "drift_min_switches": 6,
+        # 两次漂移提醒之间的冷却（秒）
+        "drift_cooldown_sec": 900,
     },
 
     # ---- 指标 ----

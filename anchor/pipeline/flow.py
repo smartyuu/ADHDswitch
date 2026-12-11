@@ -50,12 +50,15 @@ import time
 
 from ..pipeline.card_schema import PROMPT_VERSION
 from ..pipeline.compress import CardCompressor
+from ..metrics.entropy import entropy_by_duration
+from ..metrics.trl import load_events
 from ..pipeline.experiment import ExperimentMode, annotate_payload
 from ..pipeline.schema import (
     FOCUS_CHANGE, NUDGE_ACCEPTED, NUDGE_DISMISSED, NUDGE_SHOWN,
     PRODUCING_KINDS, WEB_VISIT, make_event,
 )
 from ..pipeline.seal import ContextBuilder, build_restore_manifest
+from ..pipeline.state import StateKind, StateSignal
 from ..storage.vault import CardVault, RestoreScriptBuilder
 
 # 锚点状态
@@ -117,6 +120,19 @@ class AnchorFlow(object):
         self._shown = {}              # card_id -> anchor_id
         self._last_activity = {}      # workspace_key -> 最后一次活跃时刻
         self._leave_marks = {}        # workspace_key -> 首次离开标记时刻
+        # --- 注意力漂移检测 ---
+        sched_cfg = self.cfg.get_path("scheduler", {}) or {}
+        self.drift_entropy = float(
+            sched_cfg.get("drift_entropy_threshold", 0.6))
+        self.drift_noro_sec = float(sched_cfg.get("drift_noro_sec", 300))
+        self.drift_min_switches = int(sched_cfg.get("drift_min_switches", 6))
+        self._drift_active_since = None
+        self._drift_not_before = 0.0
+        # 统一仲裁：优先级 + 同状态冷却（所有状态共享每日预算）
+        from .state import Arbiter
+
+        self.arbiter = Arbiter(
+            cooldown_sec=float(sched_cfg.get("drift_cooldown_sec", 900)))
 
     # ------------------------------------------------------------------
     def start(self):
@@ -163,10 +179,98 @@ class AnchorFlow(object):
         return None
 
     def tick(self, now=None):
-        """周期性调用：检查是否有够久的离开需要封存。"""
+        """周期性调用：检查离开封存 + 认知状态机。"""
         now = now or time.time()
         self._check_departures(now)
+        self._check_states(now)
         return None
+
+    # ------------------------------------------------------------------
+    # 全流程认知状态机（见 pipeline/state.py）
+    # ------------------------------------------------------------------
+    def _check_states(self, now):
+        """收集各状态候选 → 仲裁 → 只执行最高优先级的一条。"""
+        if not self.mode.show_enabled or self.notifier is None:
+            return None
+
+        signals = []
+        for detector in (self._detect_frustrated,):
+            try:
+                signal = detector(now)
+            except Exception as exc:  # pragma: no cover
+                print("[anchor] 状态检测失败（已忽略）: %s" % exc)
+                continue
+            if signal:
+                signals.append(signal)
+        if not signals:
+            return None
+
+        from .scheduler import Scheduler, _day_start
+
+        scheduler = Scheduler(self.db, self.cfg, regime=self.mode.regime)
+        budget = scheduler.budget_remaining(_day_start(now))
+        chosen = self.arbiter.pick(signals, now=now, budget_remaining=budget)
+        if not chosen:
+            return None
+
+        self.db.insert_event(make_event(
+            NUDGE_SHOWN, now, app="anchor",
+            payload=annotate_payload(chosen.to_payload(), self.mode)))
+        print("[anchor] [%s] %s" % (chosen.state, chosen.text.replace("\n", " | ")))
+        try:
+            self.notifier.notify(chosen.text, state=chosen.state)
+        except TypeError:
+            self.notifier.notify(chosen.text)
+        except Exception:
+            pass
+        return chosen
+
+    def _detect_frustrated(self, now):
+        """内耗态：高切换熵 + 零产出 → 合法暂停 + 降维。
+
+        高熵说明注意力被打碎，零产出说明在无效挣扎，
+        这正是 CSE 高、cse_per_output 高的典型信号。
+        """
+        window = float(self.cfg.get_path("scheduler.flow_window_sec", 1200))
+        events = load_events(self.db, now - window, now)
+        attention = [e for e in events if e["kind"] in ("focus_change", "web_visit")]
+        if len(attention) < self.drift_min_switches:
+            self._drift_active_since = None
+            return None
+
+        cse = entropy_by_duration(attention)
+        if cse < self.drift_entropy:
+            self._drift_active_since = None
+            return None
+
+        producing = [e for e in events
+                     if e["kind"] in PRODUCING_KINDS
+                     and e["ts"] >= now - self.drift_noro_sec
+                     and not self._is_self_generated(e)]
+        if producing:
+            self._drift_active_since = None
+            return None
+
+        if self._drift_active_since is None:
+            self._drift_active_since = now
+            return None
+        if now - self._drift_active_since < self.drift_noro_sec:
+            return None
+        no_output = now - self._drift_active_since
+        self._drift_active_since = None
+
+        workspaces = [e.get("workspace_key") or e.get("app") or ""
+                      for e in attention[-self.drift_min_switches:]]
+        distinct = len(set(w for w in workspaces if w))
+        minutes = int(no_output // 60)
+        text = ("刚刚 %d 分钟内你在 %d 个窗口间来回切换，还没有产出。\n"
+                "可以先合法暂停：回到刚才的任务，只写下一行要改的代码。"
+                % (minutes, max(2, distinct)))
+        return StateSignal(
+            StateKind.FRUSTRATED, text,
+            evidence={"cse": round(cse, 3), "switches": len(attention),
+                      "distinct_workspaces": distinct,
+                      "no_output_sec": round(no_output)})
 
     # ------------------------------------------------------------------
     def _mark_departure(self, workspace_key, ts):
@@ -422,7 +526,11 @@ class AnchorFlow(object):
         if self.notifier is None:
             return False
         try:
-            return self.notifier.notify(text)
+            # 优先弹非模态浮窗；不可用时回退到托盘/气泡通知
+            show_popup = getattr(self.notifier, "show_popup", None)
+            if show_popup is not None and show_popup(card_id, text):
+                return True
+            return self.notifier.notify(text, card_id=card_id)
         except Exception:
             return False
 
@@ -443,10 +551,19 @@ class AnchorFlow(object):
         if event.get("kind") not in PRODUCING_KINDS:
             return None
 
+        # 排除 Anchor 自己的产物：卡片写入 vault、日志与数据库写入
+        # 都会被文件监听当成 FILE_CHANGE。若不剔除，唤醒后 1ms 内
+        # 就会「产出」，精确 TRL 恒为 0，指标完全失效。
+        if self._is_self_generated(event):
+            return None
+
         wake_at = self._woken.get(key)
         if wake_at is None:
             # 不是刚唤醒的状态 → 只更新最后活跃时间
             self._last_activity[key] = ts
+            return None
+        # 产出必须发生在唤醒之后（严格大于）
+        if ts <= wake_at:
             return None
 
         result = self.db.record_output(key, ts)
@@ -465,16 +582,32 @@ class AnchorFlow(object):
                     "trl_exact": result.get("trl_exact"),
                     "trl_total": result.get("trl_total")}, self.mode)))
             card_id = result.get("card_id")
-            if card_id:
-                self.db.update_card(card_id, accepted_at=ts,
-                                    trl_exact=result.get("trl_exact"),
-                                    adopt_kind="implicit")
-                self.db.mark_llm_call_outcome(card_id, accepted=True)
+        if card_id:
+            self.db.update_card(card_id, accepted_at=ts,
+                                trl_exact=result.get("trl_exact"),
+                                adopt_kind="implicit")
+            self.db.mark_llm_call_outcome(card_id, accepted=True)
+            if self.notifier is not None:
+                try:
+                    self.notifier.clear(card_id)
+                except Exception:
+                    pass
 
         self._woken.pop(key, None)
         print("[anchor] 工作区 %s 产出，精确 TRL = %.0f 秒"
               % (key, result.get("trl_exact") or 0))
         return result
+
+    def _is_self_generated(self, event):
+        """事件是否来自 Anchor 自身的写入（卡片/日志/数据库）。"""
+        path = str(event.get("path") or "").replace("\\", "/").lower()
+        if not path:
+            return False
+        from ..config import DATA_DIR, LOG_DIR, VAULT_DIR
+
+        roots = [str(p).replace("\\", "/").lower()
+                 for p in (VAULT_DIR, LOG_DIR, DATA_DIR)]
+        return any(path.startswith(root) for root in roots)
 
     def dismiss(self, card_id, reason="user"):
         """用户忽略卡片。"""
@@ -488,6 +621,11 @@ class AnchorFlow(object):
             workspace_key=row["workspace_key"],
             payload={"card_id": card_id, "reason": reason}))
         self.db.mark_llm_call_outcome(card_id, dismissed=True)
+        if self.notifier is not None:
+            try:
+                self.notifier.clear(card_id)
+            except Exception:
+                pass
         anchor = self.db.query_one(
             "SELECT id FROM anchors WHERE card_id = ?", (card_id,))
         if anchor:

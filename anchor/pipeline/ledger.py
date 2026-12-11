@@ -17,7 +17,8 @@ from ..config import VAULT_DIR
 from ..metrics.trl import load_events
 from ..pipeline.schema import (
     FILE_CHANGE, FOCUS_CHANGE, GIT_COMMIT, NUDGE_ACCEPTED,
-    NUDGE_DISMISSED, NUDGE_SHOWN, SHELL_CMD, VOICE_NOTE, WEB_VISIT,
+    NUDGE_AUTO_HIDDEN, NUDGE_DISMISSED, NUDGE_SHOWN, SHELL_CMD,
+    VOICE_NOTE, WEB_VISIT,
 )
 
 # 明确禁止出现在账本里的词（自检用）
@@ -179,18 +180,21 @@ class LedgerBuilder(object):
 def nudge_stats(db, day_start, day_end):
     """提示剂量统计（RQ3 的剂量-反应分析数据源）。"""
     rows = db.query(
-        "SELECT kind, COUNT(*) AS n FROM events WHERE kind IN (?,?,?)"
+        "SELECT kind, COUNT(*) AS n FROM events WHERE kind IN (?,?,?,?)"
         " AND ts >= ? AND ts < ? GROUP BY kind",
-        (NUDGE_SHOWN, NUDGE_ACCEPTED, NUDGE_DISMISSED, day_start, day_end),
+        (NUDGE_SHOWN, NUDGE_ACCEPTED, NUDGE_DISMISSED, NUDGE_AUTO_HIDDEN,
+         day_start, day_end),
     )
     stats = {row["kind"]: row["n"] for row in rows}
     shown = stats.get(NUDGE_SHOWN, 0)
     accepted = stats.get(NUDGE_ACCEPTED, 0)
     dismissed = stats.get(NUDGE_DISMISSED, 0)
+    auto_hidden = stats.get(NUDGE_AUTO_HIDDEN, 0)
     return {
         "shown": shown,
         "accepted": accepted,
         "dismissed": dismissed,
+        "auto_hidden": auto_hidden,
         "accept_rate": (float(accepted) / shown) if shown else 0.0,
         "dismiss_rate": (float(dismissed) / shown) if shown else 0.0,
     }

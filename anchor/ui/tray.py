@@ -29,7 +29,7 @@ import time
 from ..config import VAULT_DIR
 
 try:
-    from PySide6.QtCore import QTimer  # noqa: F401
+    from PySide6.QtCore import Qt, QTimer  # noqa: F401
     from PySide6.QtGui import QAction, QFont, QIcon  # noqa: F401
     from PySide6.QtWidgets import (
         QApplication, QFrame, QHBoxLayout, QLabel, QListWidget,
@@ -66,22 +66,87 @@ class CardPanelItem(object):
 
     def summary(self):
         """一行摘要（用于气泡通知）。"""
-        return self.body.replace("\n", " | ")
+        lines = [l for l in self.body.splitlines() if l.strip()]
+        text = "\n".join(lines[:2]) if lines else self.body
+        if self.next_action and self.next_action not in text:
+            text = (text + "\n下一步：" + self.next_action).strip()
+        return text
 
 
 # --------------------------------------------------------------------------
 # 通知（轻量）
 # --------------------------------------------------------------------------
+def _card_html(item):
+    """卡片 → 弹窗里的富文本 HTML（易读、带下一步高亮）。"""
+    import html as _html
+
+    def esc(text):
+        return _html.escape(str(text or ""))
+
+    lines = [l.strip() for l in (item.body or "").splitlines() if l.strip()]
+    parts = []
+    for line in lines:
+        if "：" in line and line.startswith("恢复第一步"):
+            _, _, value = line.partition("：")
+            parts.append(
+                '<p style="margin:10px 0 0 0; background:#eef6ff;'
+                'border-left:4px solid #3d8bfd; padding:8px 10px;">'
+                '<b>下一步</b><br>%s</p>' % esc(value))
+        else:
+            parts.append('<p style="margin:4px 0;">%s</p>' % esc(line))
+    if not parts:
+        parts.append('<p style="margin:4px 0;">%s</p>' % esc(item.body))
+    return "".join(parts)
+
+
 class Notifier(object):
     """跨平台通知。返回是否成功弹出。"""
 
     def __init__(self, title="Anchor"):
         self.title = title
+        self._live = {}
+        self._last_tray = None
+        self._last_inbox = None
+        # 由 daemon 注入：把状态微提醒渲染成统一浮窗
+        self.popup_hook = None
 
-    def notify(self, message, on_click=None):
+    def notify(self, message, on_click=None, card_id=None, state=None):
+        # 状态机微提醒：交给宿主渲染成统一风格的浮窗
+        hook = getattr(self, "popup_hook", None)
+        if state is not None and hook is not None:
+            try:
+                if hook(message, state):
+                    return True
+            except Exception:
+                pass
         if PYSIDE_AVAILABLE:
-            return self._notify_qt(message, on_click)
-        return self._notify_fallback(message, on_click)
+            ok = self._notify_qt(message, on_click)
+        else:
+            ok = self._notify_fallback(message, on_click)
+        if ok and card_id is not None:
+            self._live[card_id] = {
+                "tray": getattr(self, "_last_tray", None),
+                "inbox": getattr(self, "_last_inbox", None),
+            }
+        return ok
+
+    def clear(self, card_id):
+        """卡片被处理/自动消失后，关掉对应的通知与 inbox 文件。"""
+        entry = self._live.pop(card_id, None)
+        if not entry:
+            return
+        tray = entry.get("tray")
+        if tray is not None:
+            try:
+                tray.hide()
+            except Exception:
+                pass
+        inbox = entry.get("inbox")
+        if inbox and os.path.isfile(inbox):
+            try:
+                os.remove(inbox)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     def _notify_qt(self, message, on_click=None):
@@ -92,6 +157,7 @@ class Notifier(object):
             tray = QSystemTrayIcon(QIcon(), app)
             tray.setToolTip(self.title)
             tray.show()
+            self._last_tray = tray
 
             def activated(reason):
                 if on_click:
@@ -99,8 +165,6 @@ class Notifier(object):
 
             tray.activated.connect(activated)
             tray.showMessage(self.title, message, QSystemTrayIcon.Information, 10000)
-            if on_click:
-                QTimer.singleShot(12000, app.quit)
             return True
         except Exception as exc:
             print("[anchor] Qt 通知失败: %s" % exc)
@@ -119,6 +183,7 @@ class Notifier(object):
         try:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("<!-- 未读提示，点击卡片可展开 -->\n\n%s\n" % message)
+            self._last_inbox = path
         except Exception:
             pass
 
@@ -224,17 +289,22 @@ class TrayApp(object):
             panel.setMinimumWidth(460)
 
             layout = QVBoxLayout(panel)
+            layout.setSpacing(10)
 
             header = QLabel(item.title or "断点卡")
             font = QFont()
             font.setBold(True)
-            font.setPointSize(11)
+            font.setPointSize(12)
             header.setFont(font)
             layout.addWidget(header)
 
-            body = QTextBrowser()
-            body.setPlainText(item.body)
-            body.setMinimumHeight(140)
+            body = QLabel(_card_html(item))
+            body.setWordWrap(True)
+            body.setTextFormat(Qt.RichText)
+            body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            body.setStyleSheet(
+                "background:#fafafa; border:1px solid #e0e0e0;"
+                "border-radius:6px; padding:12px;")
             layout.addWidget(body)
 
             buttons = QHBoxLayout()

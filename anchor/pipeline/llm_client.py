@@ -225,7 +225,11 @@ class LLMClient(object):
         # 所以只对已知会思考的模型族下发。
         if (shape == SHAPE_OPENAI and self.disable_thinking
                 and self._supports_thinking_switch()):
+            # `thinking` 是部分网关的自定义字段；Qwen 系走 vLLM/SGLang
+            # 部署时只认 chat_template_kwargs.enable_thinking。两个都发，
+            # 不认的那个字段会被服务端忽略（实测 openhub 网关即如此）。
             payload["thinking"] = {"type": "disabled"}
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         # 某些新模型（如 claude-sonnet-5-x）只接受默认 temperature，
         # 传了反而 400。默认不传，需要时由调用方显式开启。
         if temperature is not None and not self._default_temperature_only():

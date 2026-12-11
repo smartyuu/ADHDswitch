@@ -45,7 +45,7 @@ OPTIONAL_FIELDS = (TRIED,)
 ALL_FIELDS = (CURRENT_POINT, TRIED, NEXT_STEP)
 
 # prompt 版本 —— 改动 prompt 时必须 +1，否则误差分析无法归因
-PROMPT_VERSION = "v1.2.0"
+PROMPT_VERSION = "v1.3.0"
 
 # 各字段的字数上限（超出即截断）
 MAX_FIELD_CHARS = 90
@@ -130,6 +130,8 @@ def _try_markdown(raw, notes):
         ### 卡点：xxx
     """
     mapping = {
+        "卡点（刚才）": CURRENT_POINT,
+        "恢复第一步（下一步）": NEXT_STEP,
         "卡点": CURRENT_POINT,
         "当前进度": CURRENT_POINT,
         "已尝试": TRIED,
@@ -291,13 +293,13 @@ def fields_to_body_md(fields):
     lines = []
     point = fields.get(CURRENT_POINT)
     if point:
-        lines.append("- **卡点**：%s" % point)
+        lines.append("卡点（刚才）：%s" % point)
     tried = fields.get(TRIED) or []
     if tried:
-        lines.append("- **已尝试**：%s" % "；".join(tried))
+        lines.append("已尝试：%s" % "；".join(tried))
     step = fields.get(NEXT_STEP)
     if step:
-        lines.append("- **恢复第一步**：%s" % step)
+        lines.append("恢复第一步（下一步）：%s" % step)
     return "\n".join(lines)
 
 

@@ -184,6 +184,64 @@ class TestExperimentMode(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+class TestStateMachine(unittest.TestCase):
+    def test_priority_order(self):
+        from anchor.pipeline.state import PRIORITY, StateKind
+
+        self.assertLess(PRIORITY[StateKind.RESUME], PRIORITY[StateKind.FRUSTRATED])
+        self.assertLess(PRIORITY[StateKind.FRUSTRATED], PRIORITY[StateKind.DRIFTING])
+        self.assertLess(PRIORITY[StateKind.DRIFTING], PRIORITY[StateKind.STALLED])
+        self.assertLess(PRIORITY[StateKind.STALLED], PRIORITY[StateKind.AVALANCHE])
+        self.assertLess(PRIORITY[StateKind.AVALANCHE],
+                        PRIORITY[StateKind.OVEREXTENDED])
+
+    def test_arbiter_picks_highest_priority(self):
+        from anchor.pipeline.state import Arbiter, StateKind, StateSignal
+
+        arbiter = Arbiter(cooldown_sec=900)
+        stalled = StateSignal(StateKind.STALLED, "a")
+        frustrated = StateSignal(StateKind.FRUSTRATED, "b")
+        chosen = arbiter.pick([stalled, frustrated], budget_remaining=5)
+        self.assertEqual(chosen.state, StateKind.FRUSTRATED)
+
+    def test_arbiter_single_state_per_tick(self):
+        from anchor.pipeline.state import Arbiter, StateKind, StateSignal
+
+        arbiter = Arbiter(cooldown_sec=900)
+        signals = [StateSignal(StateKind.STALLED, "a"),
+                   StateSignal(StateKind.DRIFTING, "b")]
+        first = arbiter.pick(signals)
+        self.assertEqual(first.state, StateKind.DRIFTING)
+        # 同一 tick 再取：偏航态进入冷却，只能拿到僵持态
+        second = arbiter.pick(signals)
+        self.assertEqual(second.state, StateKind.STALLED)
+
+    def test_arbiter_cooldown_blocks(self):
+        from anchor.pipeline.state import Arbiter, StateKind, StateSignal
+
+        arbiter = Arbiter(cooldown_sec=900)
+        signal = StateSignal(StateKind.FRUSTRATED, "a")
+        self.assertIsNotNone(arbiter.pick([signal]))
+        self.assertIsNone(arbiter.pick([signal]))
+
+    def test_arbiter_budget_blocks(self):
+        from anchor.pipeline.state import Arbiter, StateKind, StateSignal
+
+        arbiter = Arbiter(cooldown_sec=900)
+        signal = StateSignal(StateKind.STALLED, "a")
+        self.assertIsNone(arbiter.pick([signal], budget_remaining=0))
+
+    def test_signal_payload(self):
+        from anchor.pipeline.state import StateKind, StateSignal
+
+        payload = StateSignal(StateKind.DRIFTING, "x",
+                              evidence={"cse": 0.8}, card_id=3).to_payload()
+        self.assertEqual(payload["state_kind"], StateKind.DRIFTING)
+        self.assertEqual(payload["evidence"]["cse"], 0.8)
+        self.assertEqual(payload["card_id"], 3)
+
+
+# --------------------------------------------------------------------------
 class TestFlowLifecycle(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="anchor_flowtest_")

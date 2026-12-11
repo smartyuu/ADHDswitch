@@ -80,6 +80,9 @@ class AnchorDaemon(object):
         self._pending_cards = []
         self.notifier = None
         self._tray_app = None
+        # 弹窗宿主：非模态浮窗，由 daemon 统一埋点
+        self._popup_host = None
+        self._popped_cards = {}   # card_id -> 上次弹出时刻
         # 跨天检测：用于在 00:00 自动结算前一天的账本
         self._current_day = time.strftime("%Y-%m-%d")
 
@@ -242,6 +245,11 @@ class AnchorDaemon(object):
             self.fs_watcher.stop()
         if self.git_watcher:
             self.git_watcher.stop()
+        if self._popup_host:
+            try:
+                self._popup_host.stop()
+            except Exception:
+                pass
         try:
             self.flow.stop()
         except Exception:
@@ -268,6 +276,7 @@ class AnchorDaemon(object):
             self.flow.on_focus_change(event)
         except Exception as exc:
             print("[anchor] 主链路焦点处理失败（已忽略）: %s" % exc)
+        self._maybe_show_popup(event)
 
     def _scope_key(self, app, title, url=None, path=None, repo=None):
         """解析稳定的任务身份。
@@ -297,6 +306,39 @@ class AnchorDaemon(object):
         event["workspace_key"] = self._scope_key(app, item.get("title"), url=url)
         self.db.insert_event(event)
         self.episodes.observe(event)
+        self._maybe_show_popup(event)
+
+    def _maybe_show_popup(self, event):
+        """聚焦切回某工作区时，把该工作区最近的卡片弹出来。
+
+        `flow._present_cached_card` 已经写好了 shown 埋点，但因为 daemon
+        没有常驻 Qt 主循环，它当时发不出窗口。这里在事件循环里补弹。
+        同一卡片在冷却期内只弹一次，避免回到同一窗口时反复打扰。
+        """
+        if event.get("kind") != FOCUS_CHANGE:
+            return
+        key = event.get("workspace_key") or ""
+        if not key:
+            return
+        now = time.time()
+        try:
+            anchor = self.db.query_one(
+                "SELECT card_id FROM anchors WHERE workspace_key = ?"
+                " AND wake_at IS NOT NULL AND card_id IS NOT NULL"
+                " ORDER BY wake_at DESC LIMIT 1", (key,))
+        except Exception:
+            return
+        if not anchor or not anchor["card_id"]:
+            return
+        card_id = anchor["card_id"]
+        last = self._popped_cards.get(card_id, 0.0)
+        cooldown = float(self.cfg.get_path("flow.popup_cooldown_sec", 600))
+        if now - last < cooldown:
+            return
+        if self._show_popup(card_id):
+            self._popped_cards[card_id] = now
+            if len(self._popped_cards) > 200:
+                self._popped_cards = {card_id: now}
 
     def _on_file_event(self, info):
         ts = info.get("ts") or time.time()
@@ -478,7 +520,7 @@ class AnchorDaemon(object):
         self._notify(text, item["card_id"])
 
     def _notify(self, text, card_id):
-        """把提示送到用户面前。
+        """把提示送到用户面前：优先非模态浮窗，其次托盘/气泡。
 
         UI 不可用时静默降级为写 inbox 文件 —— 采集链路绝不因缺 GUI 依赖而中断。
         """
@@ -486,6 +528,10 @@ class AnchorDaemon(object):
         if not notifier:
             return False
         try:
+            if self._show_popup(card_id, text):
+                return True
+            if hasattr(notifier, "notify"):
+                return notifier.notify(text, card_id=card_id)
             return notifier.notify(text)
         except Exception as exc:
             print("[anchor] 通知失败（已忽略）: %s" % exc)
@@ -497,10 +543,133 @@ class AnchorDaemon(object):
             try:
                 from .ui.tray import Notifier
 
-                self.notifier = Notifier()
+                notifier = Notifier()
+                notifier.popup_hook = self._show_state_popup
+                self.notifier = notifier
             except Exception:
                 self.notifier = False
         return self.notifier
+
+    def _show_state_popup(self, message, state):
+        """把状态机微提醒渲染成统一风格的浮窗。"""
+        host = self._get_popup_host()
+        if not host:
+            return False
+        try:
+            from .ui.tray import CardPanelItem
+
+            lines = [l.strip() for l in (message or "").splitlines() if l.strip()]
+            action = lines[-1] if lines else "先休息一下"
+            body = "\n".join(lines[:-1]) if len(lines) > 1 else ""
+            item = CardPanelItem(
+                card_id=None,
+                title="Anchor 提醒 · %s" % state,
+                body=("%s\n%s" % (body, action)).strip(),
+                next_action=action,
+                workspace_key="",
+                manifest={},
+            )
+            return host.show(item)
+        except Exception as exc:
+            print("[anchor] 状态弹窗失败: %s" % exc)
+            return False
+
+    # ------------------------------------------------------------------
+    # 断点卡弹窗
+    # ------------------------------------------------------------------
+    def _get_popup_host(self):
+        """惰性创建弹窗宿主；GUI 不可用时返回 None（静默降级）。"""
+        if self._popup_host is None:
+            try:
+                from .ui.popup import PopupHost
+
+                host = PopupHost(
+                    on_accept=self.accept_card,
+                    on_later=self._later_card,
+                    on_dismiss=self.dismiss_card,
+                    on_auto_hide=self._auto_hide_card,
+                )
+                try:
+                    corner = self.db.get_setting("popup_corner", "")
+                    if corner:
+                        host.corner = tuple(int(v) for v in corner.split(","))
+                except Exception:
+                    pass
+                if not host.available():
+                    self._popup_host = False
+                else:
+                    self._popup_host = host
+            except Exception as exc:
+                print("[anchor] 弹窗不可用: %s" % exc)
+                self._popup_host = False
+        return self._popup_host or None
+
+    def _show_popup(self, card_id, text=None):
+        """把一张卡弹成非模态浮窗。返回是否成功。"""
+        host = self._get_popup_host()
+        if not host:
+            return False
+        row = self.db.card_by_id(card_id)
+        if not row:
+            return False
+        try:
+            from .ui.tray import CardPanelItem
+
+            fields = {}
+            try:
+                fields = json.loads(row["fields"] or "{}")
+            except Exception:
+                pass
+            body = row["body_md"] or text or ""
+            item = CardPanelItem(
+                card_id=card_id,
+                title="断点卡 · %s" % (row["workspace_key"] or ""),
+                body=body,
+                next_action=row["next_action"] or fields.get("next_step") or "",
+                workspace_key=row["workspace_key"] or "",
+                manifest=json.loads(row["restore_manifest"] or "{}"),
+            )
+            item.granularity = row["granularity"] or ""
+            item.degraded = bool(row["degraded"]) if "degraded" in row.keys() else False
+            return host.show(item)
+        except Exception as exc:
+            print("[anchor] 弹窗失败: %s" % exc)
+            return False
+
+    def show_popup(self, card_id, text=None):
+        """供主链路调用：弹出断点卡浮窗。"""
+        return bool(self._show_popup(card_id, text))
+
+    def _later_card(self, card_id):
+        """「稍后」：关掉弹窗，卡片留在面板/inbox 里，不算拒斥。"""
+        self._close_card_ui(card_id)
+
+    def _save_popup_position(self):
+        """记住弹窗位置，下次在用户拖到的地方出现。"""
+        if not self._popup_host:
+            return
+        try:
+            pos = self._popup_host.last_position()
+            if pos:
+                self.db.set_setting("popup_corner", "%d,%d" % (pos[0], pos[1]))
+        except Exception:
+            pass
+
+    def _auto_hide_card(self, card_id):
+        """自动消失：只记录展示时长，不算负面拒斥。"""
+        self._close_card_ui(card_id)
+        self._save_popup_position()
+        self.db.insert_event(make_event(
+            "nudge_auto_hidden", time.time(), app="anchor",
+            payload={"card_id": card_id}))
+
+    def _close_card_ui(self, card_id):
+        notifier = self._get_notifier()
+        if notifier:
+            try:
+                notifier.clear(card_id)
+            except Exception:
+                pass
 
     def _show_card_panel(self, card_id):
         """在托盘里弹出卡片浮窗（查看 / 一键打开 / 忽略）。"""
@@ -518,6 +687,9 @@ class AnchorDaemon(object):
                     on_open_vault=lambda: os.startfile(
                         os.path.join(self.vault.cards_dir))
                     if os.name == "nt" else None)
+            # 优先弹非模态浮窗；不可用时回退到托盘面板
+            if self._show_popup(card_id):
+                return self.db.card_by_id(card_id)
             item = CardPanelItem(
                 card_id=card_id,
                 title="断点卡 · %s" % (row["workspace_key"] or ""),
@@ -539,6 +711,7 @@ class AnchorDaemon(object):
         row = self.db.card_by_id(card_id)
         if not row:
             return None
+        self._close_card_ui(card_id)
         try:
             manifest = json.loads(row["restore_manifest"] or "{}")
         except Exception:
@@ -557,6 +730,8 @@ class AnchorDaemon(object):
         return script
 
     def dismiss_card(self, card_id):
+        self._close_card_ui(card_id)
+        self._save_popup_position()
         self.db.update_card(card_id, dismissed_at=time.time())
         self.db.insert_event(make_event(
             NUDGE_DISMISSED, time.time(), app="anchor",
