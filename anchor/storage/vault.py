@@ -133,6 +133,15 @@ class RestoreScriptBuilder(object):
         if not os.path.isdir(self.script_dir):
             os.makedirs(self.script_dir)
 
+    def _detect_editor(self):
+        """探测可用的编辑器 CLI：cursor > code > subl，找不到则返回空。"""
+        import shutil
+
+        for name in ("cursor", "code", "code-insiders", "subl"):
+            if shutil.which(name):
+                return name
+        return ""
+
     def build(self, manifest, card_id=None, app_hint=None):
         """生成 .cmd 脚本，返回路径。"""
         files = manifest.get("files") or []
@@ -142,6 +151,7 @@ class RestoreScriptBuilder(object):
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = os.path.join(self.script_dir, "restore_%s.cmd" % stamp)
+        editor_cmd = os.environ.get("ANCHOR_EDITOR_CMD") or self._detect_editor()
 
         lines = [
             "@echo off",
@@ -168,10 +178,10 @@ class RestoreScriptBuilder(object):
                     continue
                 line = item.get("line")
                 app = (item.get("open_with") or app_hint or "").lower()
-                if "code" in app and line:
-                    lines.append('start "" "code" --goto "%s:%s"' % (target, line))
-                elif "code" in app:
-                    lines.append('start "" "code" "%s"' % target)
+                if editor_cmd and ("code" in app or "cursor" in app) and line:
+                    lines.append('start "" "%s" --goto "%s:%s"' % (editor_cmd, target, line))
+                elif editor_cmd and ("code" in app or "cursor" in app):
+                    lines.append('start "" "%s" "%s"' % (editor_cmd, target))
                 else:
                     lines.append('start "" "%s"' % target)
             lines.append("")

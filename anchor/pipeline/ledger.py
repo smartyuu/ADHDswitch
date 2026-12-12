@@ -190,11 +190,31 @@ def nudge_stats(db, day_start, day_end):
     accepted = stats.get(NUDGE_ACCEPTED, 0)
     dismissed = stats.get(NUDGE_DISMISSED, 0)
     auto_hidden = stats.get(NUDGE_AUTO_HIDDEN, 0)
+
+    # 超时自动消失再拆一层：没看见 vs 看见了没理。
+    # 前者说明时机/位置不对，后者说明内容或颗粒度不对 —— 调优方向完全不同。
+    outcome_rows = db.query(
+        "SELECT payload FROM events WHERE kind = ? AND ts >= ? AND ts < ?",
+        (NUDGE_AUTO_HIDDEN, day_start, day_end))
+    unseen = ignored = 0
+    for row in outcome_rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except Exception:
+            payload = {}
+        outcome = payload.get("outcome")
+        if outcome == "expired_unseen":
+            unseen += 1
+        elif outcome == "expired_ignored":
+            ignored += 1
     return {
         "shown": shown,
         "accepted": accepted,
         "dismissed": dismissed,
         "auto_hidden": auto_hidden,
+        "expired_unseen": unseen,
+        "expired_ignored": ignored,
         "accept_rate": (float(accepted) / shown) if shown else 0.0,
         "dismiss_rate": (float(dismissed) / shown) if shown else 0.0,
+        "unseen_rate": (float(unseen) / shown) if shown else 0.0,
     }

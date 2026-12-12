@@ -189,10 +189,14 @@ class AnchorFlow(object):
     # 全流程认知状态机（见 pipeline/state.py）
     # ------------------------------------------------------------------
     def _check_states(self, now):
-        """收集各状态候选 → 仲裁 → 只执行最高优先级的一条。"""
-        if not self.mode.show_enabled or self.notifier is None:
-            return None
+        """收集各状态候选 → 仲裁 → 只执行最高优先级的一条。
 
+        **影子模式（shadow）**：除「回归态」外，其余状态默认只记录、
+        不弹窗。这样 S1 的主线上只有「断点恢复卡」一种干预，
+        状态判别作为调度器的**抑制条件**发挥作用，
+        同时留一份干净的日志供后续验证这些状态是否真的有用 ——
+        避免一上来就变成「五合一弹窗机」污染 A0/A1/A2 的对照。
+        """
         signals = []
         for detector in (self._detect_frustrated,):
             try:
@@ -213,6 +217,19 @@ class AnchorFlow(object):
         if not chosen:
             return None
 
+        if self._is_shadow_state(chosen.state):
+            # 只留痕，不打扰：记录候选状态与其客观特征。
+            # baseline 臂也要记 —— 这是「状态判别准确性」的基线数据。
+            self.db.insert_event(make_event(
+                "state_shadow", now, app="anchor",
+                payload=annotate_payload(chosen.to_payload(), self.mode)))
+            print("[anchor] [shadow] %s" % chosen.state)
+            return None
+
+        # baseline 臂：纯观测，除影子日志外不呈现任何提示
+        if not self.mode.show_enabled or self.notifier is None:
+            return None
+
         self.db.insert_event(make_event(
             NUDGE_SHOWN, now, app="anchor",
             payload=annotate_payload(chosen.to_payload(), self.mode)))
@@ -225,15 +242,48 @@ class AnchorFlow(object):
             pass
         return chosen
 
+    def _is_shadow_state(self, state):
+        """该状态是否只做影子记录（不弹窗）。
+
+        默认把除「回归」外的所有状态都视为影子状态。
+        可在 `scheduler.shadow_states` 里显式配置；
+        设为空列表则全部状态都直接干预（老行为）。
+        """
+        shadow = self.cfg.get_path("scheduler.shadow_states", None)
+        if shadow is None:
+            shadow = [StateKind.FRUSTRATED, StateKind.DRIFTING,
+                      StateKind.STALLED, StateKind.AVALANCHE,
+                      StateKind.OVEREXTENDED]
+        return state in shadow
+
     def _detect_frustrated(self, now):
         """内耗态：高切换熵 + 零产出 → 合法暂停 + 降维。
 
         高熵说明注意力被打碎，零产出说明在无效挣扎，
         这正是 CSE 高、cse_per_output 高的典型信号。
+
+        **必须用完整事件流算 CSE**：episode 层的 `min_episode` 丢弃规则
+        只用于「要不要生成卡片」，不能用来算熵 ——
+        否则最高频的 15–90 秒乱切恰好被过滤掉，最真实的卡住信号就消失了。
+        这里直接读 events 表（按窗口查询），不经过 episode 聚合，
+        并把敏感时段按 `redacted_session` 占位计入（保留时间轴连续性）。
         """
         window = float(self.cfg.get_path("scheduler.flow_window_sec", 1200))
-        events = load_events(self.db, now - window, now)
-        attention = [e for e in events if e["kind"] in ("focus_change", "web_visit")]
+        rows = self.db.query(
+            "SELECT ts, kind, app, workspace_key, sensitivity FROM events"
+            " WHERE ts >= ? AND ts < ? AND kind IN ('focus_change','web_visit')"
+            " ORDER BY ts ASC", (now - window, now))
+        attention = []
+        for row in rows:
+            if int(row["sensitivity"] or 0) >= 2:
+                # 敏感事件不参与内容统计，但必须占住时间轴
+                attention.append({"ts": row["ts"], "kind": "redacted_session",
+                                  "app": "redacted_session", "redacted": True,
+                                  "duration": 0.0})
+                continue
+            attention.append({"ts": row["ts"], "kind": row["kind"],
+                              "app": row["app"], "duration": 0.0,
+                              "workspace_key": row["workspace_key"]})
         if len(attention) < self.drift_min_switches:
             self._drift_active_since = None
             return None
@@ -243,10 +293,14 @@ class AnchorFlow(object):
             self._drift_active_since = None
             return None
 
-        producing = [e for e in events
-                     if e["kind"] in PRODUCING_KINDS
-                     and e["ts"] >= now - self.drift_noro_sec
-                     and not self._is_self_generated(e)]
+        # 产出事件单独查：与 CSE 用的是同一时间窗，但只看产出一类。
+        producing_rows = self.db.query(
+            "SELECT ts, kind, app, path, workspace_key, payload FROM events"
+            " WHERE ts >= ? AND ts < ? AND kind IN (%s) ORDER BY ts ASC"
+            % ",".join("?" * len(PRODUCING_KINDS)),
+            [now - self.drift_noro_sec, now] + list(PRODUCING_KINDS))
+        producing = [r for r in producing_rows
+                     if not self._is_self_generated(dict(r))]
         if producing:
             self._drift_active_since = None
             return None
@@ -326,6 +380,26 @@ class AnchorFlow(object):
             print("[anchor] 工作区 %s 离开 %.0f 秒，锚点 #%d 已开，异步封存中"
                   % (workspace_key, ts - departed_at, anchor_id))
 
+    def _anchor_still_sealing(self, anchor_id):
+        """该锚点是否仍在封存中（还没生成卡片）。"""
+        row = self.db.anchor_by_id(anchor_id)
+        if not row:
+            return False
+        return row.get("status") == "sealing" and not row.get("card_id")
+
+    def _generation_of(self, anchor_id):
+        row = self.db.anchor_by_id(anchor_id)
+        return (row or {}).get("generation_id") or 0
+
+    def _latest_generation(self, workspace_key):
+        """该工作区目前最新的回合代号。"""
+        rows = self.db.query(
+            "SELECT generation_id FROM anchors WHERE workspace_key = ?"
+            " ORDER BY generation_id DESC LIMIT 1", (workspace_key,))
+        if not rows:
+            return None
+        return rows[0]["generation_id"] or 0
+
     def _has_productive(self, workspace_key, departed_at, ts):
         """该工作区在离开前是否有产出。
 
@@ -357,9 +431,22 @@ class AnchorFlow(object):
             return None
         # 回来了 → 取消离开标记
         self._leave_marks.pop(workspace_key, None)
+
+        # 防过期：只有当同一工作区已经开启了**更新的一回合**时，
+        # 这次封存的结果才应该丢弃。若只是「封存还没做完就切回来」，
+        # 卡片仍然可用 —— 用户回来后看到的正是刚离开时的现场。
+        pending = self._pending_anchor.get(workspace_key)
+        if pending is not None:
+            self._pending_anchor.pop(workspace_key, None)
+            latest = self._latest_generation(workspace_key)
+            if latest is not None and latest > self._generation_of(pending):
+                self.db.mark_anchor_stale(pending, "superseded")
+                print("[anchor] 锚点 #%d 已被更新回合取代，标记过期" % pending)
+
         row = self.db.query_one(
             "SELECT * FROM anchors WHERE workspace_key = ? AND wake_at IS NULL"
-            " AND status IN ('sealed','sealing') ORDER BY departed_at DESC LIMIT 1",
+            " AND status IN ('sealed','sealing') AND COALESCE(stale,0) = 0"
+            " ORDER BY departed_at DESC LIMIT 1",
             (workspace_key,))
         if not row:
             return None
@@ -393,8 +480,17 @@ class AnchorFlow(object):
                 print("[anchor] 异步封存失败（已忽略）: %s" % exc)
 
     def _process_job(self, anchor_id, workspace_key, departed_at):
-        """执行封存 + 生成卡片。"""
+        """执行封存 + 生成卡片。
+
+        **防过期**：封存是异步的，用户在 LLM 返回前可能已经切回并开启了
+        新回合。此时旧结果不应该落库、更不应该变成「最新卡片」。
+        所以每个阶段完成后都复查一次 `stale`，一旦过期就丢弃结果。
+        """
         started = time.time()
+        if self.db.anchor_is_stale(anchor_id):
+            print("[anchor] 锚点 #%d 已过期，跳过封存" % anchor_id)
+            self._pending_anchor.pop(workspace_key, None)
+            return None
         episode = self._episode_for(workspace_key, departed_at)
         if episode is None:
             # 没有 episode 记录 → 用「离开时刻之前的一个窗口」兜底。
@@ -422,6 +518,12 @@ class AnchorFlow(object):
             return None
 
         card = self.compressor.compress(pack)
+        # LLM 很慢：回来之后立刻复查是否过期，过期就丢弃这次结果，
+        # 避免旧卡片覆盖用户已经重新进入的现场。
+        if self.db.anchor_is_stale(anchor_id):
+            print("[anchor] 锚点 #%d 在 LLM 期间过期，丢弃卡片" % anchor_id)
+            self._record_llm_call(card, None, episode, pack, stale=True)
+            return None
         manifest = build_restore_manifest(pack)
         card.update({
             "episode_id": episode.get("id"),
@@ -453,7 +555,7 @@ class AnchorFlow(object):
                  (card.get("next_action") or "")[:50]))
         return card_id
 
-    def _record_llm_call(self, card, card_id, episode, pack):
+    def _record_llm_call(self, card, card_id, episode, pack, stale=False):
         """把这次生成的完整元信息写进 llm_calls 表。"""
         try:
             input_summary = _summarize_pack(pack)
@@ -461,7 +563,7 @@ class AnchorFlow(object):
                 "ts": card.get("created_at", time.time()),
                 "card_id": card_id,
                 "episode_id": episode.get("id"),
-                "workspace_key": card.get("workspace_key"),
+                "workspace_key": card.get("workspace_key") or episode.get("workspace_key"),
                 "mode": self.cfg.get_path("seal.llm_mode"),
                 "model": self.cfg.get_path("seal.llm_model"),
                 "prompt_version": card.get("prompt_version", PROMPT_VERSION),
@@ -473,7 +575,8 @@ class AnchorFlow(object):
                 "latency_ms": card.get("latency_ms"),
                 "ok": card.get("method", "").startswith("llm:"),
                 "degraded": bool(card.get("degraded")),
-                "degrade_reason": card.get("degrade_reason", ""),
+                "degrade_reason": card.get("degrade_reason", "") if not stale else
+                                  "stale_discarded",
                 "issues": json.dumps(card.get("issues") or [], ensure_ascii=False),
                 "fidelity": card.get("fidelity"),
             })
@@ -516,7 +619,13 @@ class AnchorFlow(object):
             payload=annotate_payload({
                 "card_id": card_id, "anchor_id": anchor["id"],
                 "granularity": "text", "reason": "wake",
-                "source": "cache", "fields": fields}, self.mode)))
+                "source": "cache", "fields": fields,
+                # 生成方式必须显式记录：llm 卡片与 template 降级卡
+                # 不是同一个干预，混在一起会拉低 A2 的真实效应量
+                "source_mode": row["method"] or "",
+                "degraded": bool(row["degraded"]) if "degraded" in row.keys() else False,
+                "fidelity": row["fidelity"],
+            }, self.mode)))
 
         if self.show_on_wake:
             self._notify(text, card_id)

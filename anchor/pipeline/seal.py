@@ -30,6 +30,8 @@ class ContextBuilder(object):
         self.cfg = as_config(cfg)
         self.db = db
         self.privacy = privacy or PrivacyFilter(self.cfg)
+        # 由调用方（daemon）在封存时传入的编辑器位置提示
+        self._editor_hint = {}
 
     # ------------------------------------------------------------------
     def build(self, episode, window_sec=None):
@@ -65,9 +67,14 @@ class ContextBuilder(object):
             })
 
         # 脱敏（过滤敏感事件、剥离 token）
+        # 注意：敏感事件不直接丢弃，而是记成「占位」——
+        # 直接丢弃会在时间轴上留下看不见的黑洞，
+        # 让「离开时长」「空闲判定」等指标把敏感时段误判成别的模式。
         kept = []
+        redacted = []
         for event in events:
             if event["sensitivity"] >= 2:
+                redacted.append(event["ts"])
                 continue
             self.privacy.scrub_event(event)
             kept.append(event)
@@ -88,8 +95,86 @@ class ContextBuilder(object):
             "editor": self._editor(kept),
             "app_sequence": self._app_sequence(kept),
             "evidence_ids": [e["id"] for e in kept],
+            # 敏感时段只留时间戳占位，不留任何内容。
+            # 下游（CSE/空闲/中断时长）可以据此知道「这段时间有活动但不可见」，
+            # 从而避免把敏感时段误算成空闲或切走。
+            "redacted_span": {
+                "count": len(redacted),
+                "first_ts": min(redacted) if redacted else None,
+                "last_ts": max(redacted) if redacted else None,
+            },
         }
+        # 兜底：封存窗口内没有可用文件/网页时，用窗口外的最近活动补齐，
+        # 否则重建清单会是空的，「一键恢复现场」就什么也打不开。
+        if not pack["files"]:
+            pack["files"] = self._recent_files(episode, limit=6)
+        if not pack["web"]:
+            pack["web"] = self._recent_web(end, limit=5)
+        if not pack["editor"] and pack["files"]:
+            first = pack["files"][0]
+            pack["editor"] = {"path": first["path"],
+                              "line": first.get("last_line"),
+                              "col": None, "app": None}
         return pack
+
+    def _recent_files(self, episode, limit=6):
+        """封存窗口外的最近修改文件（同工作区优先）。"""
+        key = episode.get("workspace_key") or ""
+        try:
+            rows = self.db.query(
+                "SELECT path, ts, workspace_key FROM events"
+                " WHERE kind = ? AND path IS NOT NULL AND path != ''"
+                " ORDER BY ts DESC LIMIT 120", (FILE_CHANGE,))
+        except Exception:
+            return []
+        out, seen = [], set()
+        for row in rows:
+            path = row["path"]
+            norm = path.replace("\\", "/").lower()
+            if norm in seen or self._is_internal_path(norm):
+                continue
+            seen.add(norm)
+            repo, rel = infer_repo_and_path(path)
+            same = bool(key) and (row["workspace_key"] or "") == key
+            out.append({
+                "path": path, "repo": repo, "rel_path": rel,
+                "basename": os.path.basename(path), "last_ts": row["ts"],
+                "changes": 1, "last_line": None, "_same": same,
+            })
+            if len(out) >= limit * 4:
+                break
+        out.sort(key=lambda x: (not x.pop("_same", False), -(x["last_ts"] or 0)))
+        return out[:limit]
+
+    def _recent_web(self, end, limit=5):
+        """封存窗口外的最近浏览记录。"""
+        try:
+            rows = self.db.query(
+                "SELECT url, window_title, ts FROM events"
+                " WHERE kind = ? AND url IS NOT NULL AND url != ''"
+                " ORDER BY ts DESC LIMIT ?", (WEB_VISIT, limit * 3))
+        except Exception:
+            return []
+        out, seen = [], set()
+        for row in rows:
+            if row["url"] in seen:
+                continue
+            seen.add(row["url"])
+            out.append({"url": row["url"], "title": row["window_title"],
+                        "ts": row["ts"]})
+            if len(out) >= limit:
+                break
+        return out
+
+    @staticmethod
+    def _is_internal_path(norm_path):
+        """Anchor 自身写入的路径（卡片库/日志/数据）不是用户工作文件。"""
+        from ..config import DATA_DIR, LOG_DIR, VAULT_DIR
+
+        for root in (VAULT_DIR, LOG_DIR, DATA_DIR):
+            if norm_path.startswith(str(root).replace("\\", "/").lower()):
+                return True
+        return False
 
     # ------------------------------------------------------------------
     def _files(self, events):
@@ -100,6 +185,9 @@ class ContextBuilder(object):
                 continue
             path = event.get("path")
             if not path:
+                continue
+            # Anchor 自己写卡片库/日志的事件不是用户的工作文件
+            if self._is_internal_path(path.replace("\\", "/").lower()):
                 continue
             entry = by_path.setdefault(path, {
                 "path": path,
@@ -195,6 +283,11 @@ class ContextBuilder(object):
                 "col": payload.get("col"),
                 "app": payload.get("app"),
             }
+        # 标题解析出的位置（daemon 在封存时传入）
+        hint = (self._editor_hint or {})
+        if hint.get("path"):
+            return {"path": hint["path"], "line": hint.get("line"),
+                    "col": hint.get("col"), "app": hint.get("app")}
         # 兜底：用最近编辑的文件
         for entry in self._files(events):
             return {

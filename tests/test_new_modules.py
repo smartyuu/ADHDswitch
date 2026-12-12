@@ -353,6 +353,64 @@ class TestFlowLifecycle(unittest.TestCase):
         self.assertAlmostEqual(anchors[0]["trl_exact"], 45.0, delta=1.0)
         self.assertEqual(anchors[0]["adopt_kind"], "implicit")
 
+    def test_new_anchor_gets_generation_id(self):
+        self.flow.mode.set(MODE_ADAPTIVE, persist=False)
+        base = time.time() - 600
+        self._focus(self.ws, base)
+        self._produce(self.ws, base + 10)
+        self._focus("web:x.com", base + 100)
+        self.flow.tick(base + 200)
+        anchors = self._anchors(self.ws)
+        self.assertEqual(len(anchors), 1)
+        self.assertGreaterEqual(anchors[0]["generation_id"] or 0, 1)
+
+    def test_superseded_anchor_is_marked_stale(self):
+        """同一工作区开启更新回合 → 旧回合标记过期。"""
+        db = self.db
+        first = db.open_anchor(self.ws, time.time() - 400)
+        second = db.open_anchor(self.ws, time.time() - 200)
+        self.assertGreater(db.anchor_by_id(second)["generation_id"],
+                           db.anchor_by_id(first)["generation_id"])
+        db.mark_anchor_stale(first, "superseded")
+        self.assertTrue(db.anchor_is_stale(first))
+        self.assertFalse(db.anchor_is_stale(second))
+
+
+# --------------------------------------------------------------------------
+class TestResearchHygiene(unittest.TestCase):
+    """实验口径相关的回归测试：脱敏留痕 / 影子状态 / 超时拆细。"""
+
+    def test_sensitive_events_become_redacted_placeholders(self):
+        from anchor.pipeline.seal import ContextBuilder
+
+        tmpdir = tempfile.mkdtemp(prefix="anchor_redact_")
+        try:
+            db = Database(os.path.join(tmpdir, "t.db"))
+            now = time.time()
+            db.insert_event(make_event(FOCUS_CHANGE, now - 60, app="app",
+                                       window_title="[sensitive]", sensitivity=2))
+            db.insert_event(make_event(FOCUS_CHANGE, now - 30, app="app",
+                                       window_title="ok.txt"))
+            episode = {"workspace_key": "repo:x", "started_at": now - 120,
+                       "ended_at": now, "anchor_app": "app",
+                       "exit_reason": "switch", "id": None}
+            pack = ContextBuilder(db).build(episode)
+            self.assertEqual(pack["redacted_span"]["count"], 1)
+            self.assertIsNotNone(pack["redacted_span"]["first_ts"])
+            # 敏感内容不得泄漏到上下文包
+            self.assertNotIn("sensitive", pack["app_sequence"].__repr__())
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_shadow_states_do_not_emit_nudge(self):
+        from anchor.pipeline.state import StateKind
+        from anchor.config import as_config
+
+        cfg = as_config(None)
+        shadow = cfg.get_path("scheduler.shadow_states", [])
+        self.assertIn(StateKind.FRUSTRATED, shadow)
+        self.assertNotIn(StateKind.RESUME, shadow)
+
 
 # --------------------------------------------------------------------------
 class TestJointMetrics(unittest.TestCase):

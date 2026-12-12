@@ -12,6 +12,10 @@ from __future__ import print_function
 import math
 
 
+# 敏感时段的占位名：只占位置，不携带任何内容。
+REDACTED_SESSION = "redacted_session"
+
+
 def shannon_entropy(counts):
     """由 {key: count} 计算香农熵（bit）。"""
     total = float(sum(counts.values()))
@@ -61,13 +65,21 @@ def entropy_by_duration(events, key="app", max_keys=None):
 
     max_keys 传入时作为归一化基准（固定参考词表），
     这样不同时间窗口的 CSE 才可比 —— 这是跨日/跨臂比较的前提。
+
+    敏感事件已在上游被替换成 `redacted_session` 占位（保留时间戳、无内容），
+    它们会作为独立的“不可见会话”计入熵 —— 既不让上下文泄漏，
+    也不让敏感时段从时间轴上凭空消失。
     """
     counts = {}
+    redacted = 0
     for event in events:
         name = event.get(key) or "unknown"
         duration = float(event.get("duration") or 0.0)
         if duration <= 0:
             duration = 1.0
+        if event.get("redacted") or name == REDACTED_SESSION:
+            redacted += 1
+            name = "%s:%d" % (REDACTED_SESSION, redacted)
         counts[name] = counts.get(name, 0.0) + duration
     return normalized_entropy(counts, max_keys=max_keys)
 

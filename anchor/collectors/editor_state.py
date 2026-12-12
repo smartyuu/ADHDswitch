@@ -18,6 +18,46 @@ import time
 
 STATE_FILE_NAMES = ("anchor_state.json", ".anchor_state.json")
 
+# 编辑器窗口标题里的「文件:行号[:列]」片段，例如
+#   "flow.py:84:5 - adhdswitch - Visual Studio Code"
+_TITLE_LOCATION_RE = None
+_LAST_DIR = ""
+
+
+def set_last_dir(directory):
+    """记录最近编辑文件所在的目录，用于把标题里的文件名补成绝对路径。"""
+    global _LAST_DIR
+    if directory:
+        _LAST_DIR = directory
+
+
+def _title_regex():
+    global _TITLE_LOCATION_RE
+    if _TITLE_LOCATION_RE is None:
+        import re
+
+        _TITLE_LOCATION_RE = re.compile(
+            r"([^\s:][^:]*?\.\w+):(\d+)(?::(\d+))?(?=\s|$)")
+    return _TITLE_LOCATION_RE
+
+
+def parse_title_location(title):
+    """从窗口标题解析 (文件名, 行号, 列号)，解析不到返回 (None, None, None)。
+
+    纯字符串解析，不依赖具体编辑器；VS Code / VSCodium / Cursor /
+    Sublime 等都会在标题里带「文件:行号」。
+    """
+    if not title:
+        return None, None, None
+    match = _title_regex().search(title)
+    if not match:
+        return None, None, None
+    name, line, col = match.group(1), match.group(2), match.group(3)
+    # 标题里只有文件名时，拼回最近编辑文件的绝对路径
+    if os.path.dirname(name) == "" and _LAST_DIR:
+        name = os.path.join(_LAST_DIR, name)
+    return name.strip(), int(line), int(col) if col else None
+
 
 class EditorStateCollector(object):
     """读取编辑器状态文件（由配套扩展或用户脚本写入）。"""
@@ -52,6 +92,20 @@ class EditorStateCollector(object):
                     continue
         return None
 
+    def observe_title(self, title, ts=None):
+        """从窗口标题补充光标位置（文件:行号）。
+
+        这是没有扩展时的零成本兜底：不注入按键、不读编辑器内部状态，
+        只解析标题里用户本来就能看到的文本。
+        """
+        name, line, col = parse_title_location(title)
+        if not name or line is None:
+            return None
+        value = {"path": name, "line": line, "col": col,
+                 "app": None, "ts": ts or time.time(), "source": "title"}
+        self._cache = {"ts": ts or time.time(), "value": value}
+        return value
+
 
 class RecentFileTracker(object):
     """由文件事件推断「最近编辑的文件」，作为编辑器状态的兜底。"""
@@ -59,17 +113,24 @@ class RecentFileTracker(object):
     def __init__(self):
         self._last = None
         self._last_ts = 0.0
+        self._line = None
+        self._col = None
 
-    def observe(self, path, ts=None):
+    def observe(self, path, ts=None, line=None, col=None):
         if not path:
             return
         self._last = path
         self._last_ts = ts or time.time()
+        set_last_dir(os.path.dirname(path))
+        if line is not None:
+            self._line = line
+            self._col = col
 
     def current(self):
         if not self._last:
             return None
-        return {"path": self._last, "line": None, "col": None, "ts": self._last_ts}
+        return {"path": self._last, "line": self._line,
+                "col": self._col, "ts": self._last_ts}
 
     def latest(self, within_sec=600.0):
         """仅在最近 within_sec 内有编辑才返回。"""

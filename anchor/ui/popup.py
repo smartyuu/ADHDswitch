@@ -34,6 +34,46 @@ AUTO_HIDE_SEC = 20.0
 FADE_MS = 260
 
 
+def clean_md(text):
+    """去掉 Markdown 记号：**粗体**、`代码`、_斜体_、# 标题、列表前缀。
+
+    卡片正文本来就是给人直接读的，弹窗里不该看到原始符号。
+    """
+    if not text:
+        return ""
+    import re
+
+    out = text
+    out = re.sub(r"^\s*[-*+]\s+", "", out)
+    out = re.sub(r"^\s*#+\s*", "", out)
+    out = re.sub(r"\*\*(.+?)\*\*", r"\1", out)
+    out = re.sub(r"__(.+?)__", r"\1", out)
+    out = re.sub(r"(?<!\w)\*(.+?)\*(?!\w)", r"\1", out)
+    out = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", out)
+    out = re.sub(r"`([^`]+)`", r"\1", out)
+    out = re.sub(r"\[(.+?)\]\((.+?)\)", r"\1", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
+
+
+def extract_path(text):
+    """从一句话里提取可打开的 Windows 路径（文件或目录）。"""
+    if not text:
+        return None
+    import re
+
+    # 优先带盘符的路径，允许中英文与空格直到行尾/标点
+    match = re.search(r"([A-Za-z]:[\\/][^，。；;、\n\"'<>|]+?\.\w{1,8})(?=[\s，。；;、]|$)",
+                      text)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"([A-Za-z]:[\\/][^，。；;、\n\"'<>|]+)", text)
+    if match:
+        candidate = match.group(1).strip().rstrip("，。；;、")
+        return candidate
+    return None
+
+
 class PopupCard(QWidget):
     """一张断点卡的浮窗。
 
@@ -54,6 +94,9 @@ class PopupCard(QWidget):
         self.on_auto_hide = on_auto_hide
         self._closed = False
         self._hovering = False
+        # 是否被用户「看过」：悬停过或窗口曾被激活过。
+        # 自动消失时用它区分「没看见」与「看见了但没采取行动」。
+        self._seen = False
         self._remaining_ms = int(auto_hide_sec * 1000)
 
         self.setWindowFlags(
@@ -104,10 +147,10 @@ class PopupCard(QWidget):
         layout.addLayout(meta_row)
 
         # --- 核心行动区：恢复第一步置顶 ---
-        action_text = self.item.next_action or self._fallback_action()
+        action_text = clean_md(self.item.next_action or self._fallback_action())
         if getattr(self.item, "card_id", None) is None:
             # 漂移微提醒：正文第一行是观察，第二行才是动作
-            lines = [l.strip() for l in (self.item.body or "").splitlines()
+            lines = [clean_md(l.strip()) for l in (self.item.body or "").splitlines()
                      if l.strip()]
             if lines:
                 action_text = lines[-1]
@@ -182,7 +225,7 @@ class PopupCard(QWidget):
     def _detail_text(self):
         lines = []
         for line in (self.item.body or "").splitlines():
-            line = line.strip()
+            line = clean_md(line.strip())
             if not line or line.startswith("恢复第一步"):
                 continue
             lines.append(line)
@@ -194,7 +237,7 @@ class PopupCard(QWidget):
     def _fallback_action(self):
         for line in (self.item.body or "").splitlines():
             if line.strip().startswith("恢复第一步"):
-                return line.split("：", 1)[-1].strip()
+                return clean_md(line.split("：", 1)[-1].strip())
         return "打开最近修改的文件查看"
 
     # ------------------------------------------------------------------
@@ -229,6 +272,7 @@ class PopupCard(QWidget):
 
     def enterEvent(self, event):  # noqa: N802
         self._hovering = True
+        self._seen = True
         QWidget.enterEvent(self, event)
 
     def leaveEvent(self, event):  # noqa: N802
@@ -265,7 +309,11 @@ class PopupCard(QWidget):
     def _auto_hide(self):
         self._finish()
         if self.on_auto_hide and self.item.card_id is not None:
-            self.on_auto_hide(self.item.card_id)
+            try:
+                self.on_auto_hide(self.item.card_id, seen=self._seen)
+            except TypeError:
+                # 兼容旧回调（只接收 card_id）
+                self.on_auto_hide(self.item.card_id)
 
     def _finish(self):
         if self._closed:

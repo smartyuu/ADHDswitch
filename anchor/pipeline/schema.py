@@ -22,11 +22,13 @@ NUDGE_ACCEPTED = "nudge_accepted"
 NUDGE_DISMISSED = "nudge_dismissed"
 RESTORE_EXECUTED = "restore_executed"
 NUDGE_AUTO_HIDDEN = "nudge_auto_hidden"
+# 影子状态：只记录、不弹窗（用于验证状态判别本身的准确率）
+STATE_SHADOW = "state_shadow"
 
 EVENT_KINDS = (
     FOCUS_CHANGE, WEB_VISIT, FILE_CHANGE, GIT_COMMIT, GIT_DIFF, SHELL_CMD,
     VOICE_NOTE, EDITOR_STATE, NUDGE_SHOWN, NUDGE_ACCEPTED, NUDGE_DISMISSED,
-    RESTORE_EXECUTED, NUDGE_AUTO_HIDDEN,
+    RESTORE_EXECUTED, NUDGE_AUTO_HIDDEN, STATE_SHADOW,
 )
 
 # 产出事件：TRL 的硬终点。只有这些事件被视为「产生了可观测产出」

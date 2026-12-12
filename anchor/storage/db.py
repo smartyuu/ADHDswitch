@@ -216,6 +216,10 @@ class Database(object):
             ],
             "anchors": [
                 ("mode", "TEXT"),
+                # generation_id：同一工作区每次「离开→封存」的代号。
+                # 用它可以取消过期封存任务，避免旧卡片覆盖最新现场。
+                ("generation_id", "INTEGER"),
+                ("stale", "INTEGER DEFAULT 0"),
             ],
         }
         for table, columns in additions.items():
@@ -490,14 +494,45 @@ class Database(object):
 
     # -- 锚点状态机 ---------------------------------------------------
     def open_anchor(self, workspace_key, departed_at, episode_id=None, mode=None):
-        """记录一次「离开工作区」。返回 anchor id。"""
+        """记录一次「离开工作区」。返回 anchor id。
+
+        `generation_id` 取该工作区历史最大值 +1：
+        同一工作区每次重新离开都会递增，旧的未完成封存据此判定过期。
+        """
         with self._write_lock:
+            generation = 1
+            try:
+                row = self.conn.execute(
+                    "SELECT MAX(generation_id) AS g FROM anchors"
+                    " WHERE workspace_key = ?", (workspace_key,)).fetchone()
+                generation = int((row["g"] if row else 0) or 0) + 1
+            except Exception:
+                pass
             cur = self.conn.execute(
-                "INSERT INTO anchors (workspace_key, episode_id, departed_at, mode, status)"
-                " VALUES (?,?,?,?,'sealing')",
-                (workspace_key, episode_id, departed_at, mode))
+                "INSERT INTO anchors (workspace_key, episode_id, departed_at, mode,"
+                " status, generation_id) VALUES (?,?,?,?,'sealing',?)",
+                (workspace_key, episode_id, departed_at, mode, generation))
             self.conn.commit()
             return cur.lastrowid
+
+    def anchor_by_id(self, anchor_id):
+        row = self.query_one("SELECT * FROM anchors WHERE id = ?", (anchor_id,))
+        return dict(row) if row else None
+
+    def mark_anchor_stale(self, anchor_id, reason="superseded"):
+        """把一次封存标记为过期（新回合已开始，结果不应覆盖最新现场）。"""
+        with self._write_lock:
+            self.conn.execute(
+                "UPDATE anchors SET stale = 1, status = 'stale' WHERE id = ?",
+                (anchor_id,))
+            self.conn.commit()
+
+    def anchor_is_stale(self, anchor_id):
+        row = self.query_one(
+            "SELECT stale, status FROM anchors WHERE id = ?", (anchor_id,))
+        if not row:
+            return True
+        return bool(row["stale"]) or row["status"] == "stale"
 
     def seal_anchor(self, anchor_id, sealed_at, card_id):
         with self._write_lock:

@@ -220,6 +220,26 @@ def cmd_accept(args):
     return 0 if script else 1
 
 
+def cmd_restore(args):
+    """重新执行某张卡片的恢复脚本（列表 / 重跑）。"""
+    from .daemon import AnchorDaemon
+
+    daemon = AnchorDaemon()
+    if args.card_id is None:
+        for row in daemon.db.query(
+                "SELECT id, workspace_key, accepted_at FROM cards"
+                " WHERE restore_manifest IS NOT NULL ORDER BY id DESC LIMIT 10"):
+            print("  #%s %s accepted=%s" % (row["id"], row["workspace_key"],
+                                           bool(row["accepted_at"])))
+        return 0
+    script = daemon.accept_card(args.card_id)
+    if not script:
+        print("无法恢复卡片 #%s" % args.card_id)
+        return 1
+    print("恢复脚本: %s" % script)
+    return 0
+
+
 def cmd_status(args):
     cfg = get_config()
     db = get_db()
@@ -531,6 +551,10 @@ def main(argv=None):
     p = sub.add_parser("dismiss", help="忽略一张卡片")
     p.add_argument("card_id", type=int)
     p.set_defaults(func=cmd_dismiss)
+
+    p = sub.add_parser("restore", help="查看/重跑卡片恢复脚本")
+    p.add_argument("card_id", type=int, nargs="?", default=None)
+    p.set_defaults(func=cmd_restore)
 
     p = sub.add_parser("export", help="导出研究数据（CSV/JSONL/MD）")
     p.add_argument("--out", default="data/export", help="导出目录")

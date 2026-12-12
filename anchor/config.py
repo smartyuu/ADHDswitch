@@ -71,6 +71,14 @@ DEFAULTS = {
         "max_git_repos": 20,
     },
 
+    # ---- 重建（N3）----
+    "restore": {
+        # 点「一键恢复现场」时是否直接执行生成的脚本（False = 只生成）
+        "auto_run": True,
+        # 两次自动执行之间的最短间隔（秒），防止连环拉起窗口
+        "cooldown_sec": 60,
+    },
+
     # ---- 工作区归属与 episode 切分 ----
     "episode": {
         # 视为「主工作区」的应用名（小写匹配）。空列表 = 用默认集合
@@ -214,6 +222,11 @@ DEFAULTS = {
         "drift_min_switches": 6,
         # 两次漂移提醒之间的冷却（秒）
         "drift_cooldown_sec": 900,
+        # 影子状态名单：只记录不弹窗。
+        # 默认除「回归态」外全部走影子，保证 S1 主线只有断点恢复卡一种干预。
+        # 设为空列表 [] 则恢复为「所有状态都直接干预」。
+        "shadow_states": ["frustrated", "drifting", "stalled",
+                          "avalanche", "overextended"],
     },
 
     # ---- 指标 ----

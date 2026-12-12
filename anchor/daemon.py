@@ -83,6 +83,7 @@ class AnchorDaemon(object):
         # 弹窗宿主：非模态浮窗，由 daemon 统一埋点
         self._popup_host = None
         self._popped_cards = {}   # card_id -> 上次弹出时刻
+        self._last_restore_ts = 0.0
         # 跨天检测：用于在 00:00 自动结算前一天的账本
         self._current_day = time.strftime("%Y-%m-%d")
 
@@ -270,6 +271,7 @@ class AnchorDaemon(object):
         # 任务身份：用 ScopeResolver（按仓库根），而不是窗口标题
         event["workspace_key"] = self._scope_key(app, title, None, None)
         self.db.insert_event(event)
+        self.editor_states.observe_title(title, ts)
         self.episodes.observe(event)
         # 主链路：检测离开 / 切回
         try:
@@ -451,6 +453,7 @@ class AnchorDaemon(object):
             return None
 
         try:
+            self.builder._editor_hint = episode.get("editor") or {}
             pack = self.builder.build(episode)
             card = self.compressor.compress(pack)
             manifest = build_restore_manifest(pack)
@@ -484,6 +487,13 @@ class AnchorDaemon(object):
         episode["ended_at"] = time.time()
         episode["exit_reason"] = "manual"
         episode.setdefault("productive", 1)
+        # 把当前编辑器位置（含标题解析出的行号）一并封进上下文
+        try:
+            state = self.editor_states.read() or {}
+            if state.get("path"):
+                episode["editor"] = state
+        except Exception:
+            pass
         return self._maybe_seal(episode)
 
     def _flush_pending_cards(self):
@@ -655,13 +665,21 @@ class AnchorDaemon(object):
         except Exception:
             pass
 
-    def _auto_hide_card(self, card_id):
-        """自动消失：只记录展示时长，不算负面拒斥。"""
+    def _auto_hide_card(self, card_id, seen=None):
+        """自动消失：记录展示时长与「是否被看见」，不算负面拒斥。
+
+        把「超时」拆成两类，避免把「时机不对」和「信息不对」混为一谈：
+        - expired_unseen  ：用户根本没注意到（悬停/激活都没发生）
+        - expired_ignored ：看到了但没采取行动
+        这直接影响 N2 的自适应择时调优能否定位问题。
+        """
         self._close_card_ui(card_id)
         self._save_popup_position()
+        outcome = "expired_ignored" if seen else "expired_unseen"
         self.db.insert_event(make_event(
             "nudge_auto_hidden", time.time(), app="anchor",
-            payload={"card_id": card_id}))
+            payload={"card_id": card_id, "outcome": outcome,
+                     "seen": bool(seen)}))
 
     def _close_card_ui(self, card_id):
         notifier = self._get_notifier()
@@ -716,17 +734,53 @@ class AnchorDaemon(object):
             manifest = json.loads(row["restore_manifest"] or "{}")
         except Exception:
             manifest = {}
+        if not (manifest.get("files") or manifest.get("urls")
+                or manifest.get("dirs") or (manifest.get("focus") or {}).get("path")):
+            # 旧卡片清单为空：从正文里的路径兜底，保证点击有反应
+            from .ui.popup import extract_path
+
+            path = extract_path(row["next_action"] or row["body_md"] or "")
+            if path:
+                manifest = {"files": [{"path": path, "line": None}],
+                            "urls": [], "dirs": [],
+                            "focus": {"path": path, "line": None}}
         script = self.restorer.build(manifest, card_id)
         self.db.update_card(card_id, accepted_at=time.time())
+        # 真正执行重建脚本（可在配置里关闭，只生成不执行）
+        ran, skip_reason = False, None
+        now = time.time()
+        cooldown = float(self.cfg.get_path("restore.cooldown_sec", 60))
+        if not self.cfg.get_path("restore.auto_run", True):
+            skip_reason = "auto_run_disabled"
+        elif now - self._last_restore_ts < cooldown:
+            skip_reason = "cooldown"
+        elif not (manifest.get("files") or manifest.get("urls")
+                  or manifest.get("dirs")):
+            skip_reason = "empty_manifest"
+        else:
+            self._last_restore_ts = now
+            try:
+                from .ui.tray import run_restore_script
+
+                ran = run_restore_script(script)
+                if not ran:
+                    skip_reason = "exec_failed"
+            except Exception as exc:
+                print("[anchor] 重建脚本执行失败: %s" % exc)
+                skip_reason = "exec_error"
         self.db.insert_event(make_event(
-            NUDGE_ACCEPTED, time.time(), app="anchor",
-            payload={"card_id": card_id, "script": script}))
+            NUDGE_ACCEPTED, now, app="anchor",
+            payload={"card_id": card_id, "script": script, "executed": ran,
+                     "skip_reason": skip_reason}))
         self.db.insert_event(make_event(
-            "restore_executed", time.time(), app="anchor",
-            payload={"card_id": card_id,
+            "restore_executed", now, app="anchor",
+            payload={"card_id": card_id, "executed": ran,
+                     "skip_reason": skip_reason,
                      "items_expected": len(manifest.get("files") or []) +
                                        len(manifest.get("urls") or [])}))
-        print("[anchor] 已生成重建脚本: %s" % script)
+        print("[anchor] 已生成重建脚本%s: %s%s"
+              % ("并执行" if ran else "", script,
+                 ("（跳过：%s）" % skip_reason) if skip_reason else ""))
         return script
 
     def dismiss_card(self, card_id):
